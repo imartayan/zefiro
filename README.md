@@ -72,7 +72,7 @@ There are several zstd crates in the Rust ecosystem, but most attempt to impleme
 
 ### Performance
 
-Average throughput speedup against the reference C implementation (v1.5.7) across standard corpus files (levels 1 to 22, text, binaries, small frames, and dictionary datasets).
+Average throughput speedup against the reference C implementation (v1.6.0) across standard corpus files (levels 1 to 22, text, binaries, small frames, and dictionary datasets).
 
 You can run the detailed benchmark with:
 ```sh
@@ -81,23 +81,23 @@ cargo r -r -p compare --bin bench -- --exhaustive
 
 `--threads 4` adds the multi-threaded zefiro and rust-zstd with 4 threads, and `--large` adds larger inputs (fetched with `scripts/fetch-large-corpus.sh`).
 
-#### ARM (Apple M1, 2026-11-29)
+#### ARM (Apple M1, 2026-11-30)
 
 | Mode | zefiro | rust-zstd | ruzstd | zrip | mzstd |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| One-shot | **+5.2%** | +4.1% | -69.7% | -12.8% | -14.2% |
-| Stream | **+5.4%** | +2.3% | -68.7% | -20.3% | -15.7% |
-| One-shot, 4 threads | **+121.0%** | +84.0% | - | - | - |
-| Stream, 4 threads | **+115.5%** | +77.7% | - | - | - |
+| One-shot | **+18.7%** | +17.1% | -66.0% | -2.1% | -3.7% |
+| Stream | **+18.7%** | +14.7% | -65.0% | -11.0% | -5.6% |
+| One-shot, 4 threads | **+149.9%** | +107.0% | - | - | - |
+| Stream, 4 threads | **+143.5%** | +100.0% | - | - | - |
 
-#### x86 (AMD Zen 3, 2026-11-05)
+#### x86 (AMD Zen 3, 2026-11-30)
 
 | Mode | zefiro | rust-zstd | ruzstd | zrip | mzstd |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| One-shot | **+10.5%** | **+10.5%** | -67.1% | -16.2% | +2.5% |
-| Stream | **+9.9%** | +8.8% | -64.1% | -44.3% | -1.8% |
-| One-shot, 4 threads | +90.1% | **+93.6%** | - | - | - |
-| Stream, 4 threads | **+80.3%** | +77.7% | - | - | - |
+| One-shot | +5.0% | **+6.9%** | -68.4% | -20.8% | -2.0% |
+| Stream | **+5.2%** | **+5.2%** | -65.3% | -47.0% | -5.5% |
+| One-shot, 4 threads | **+93.8%** | +86.6% | - | - | - |
+| Stream, 4 threads | **+77.7%** | +67.2% | - | - | - |
 
 ## Acknowledgements
 

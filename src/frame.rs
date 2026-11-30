@@ -265,6 +265,32 @@ pub(crate) fn scan_frame(src: &[u8]) -> Result<(FrameInfo, usize), Error> {
     Ok((info, compressed_blocks))
 }
 
+// Fast gate check for one-shot pipelining: returns true once the frame has at least
+// `gate_blocks` compressed blocks and `gate_bytes` bytes, without walking the remaining blocks.
+pub(crate) fn frame_passes_gate(src: &[u8], gate_blocks: usize, gate_bytes: usize) -> bool {
+    let Ok(FrameStart::Frame(header)) = parse_frame_start(src) else {
+        return false;
+    };
+    let (mut pos, mut compressed) = (header.header_size, 0);
+    loop {
+        let Ok(block) = parse_block_header(&src[pos..]) else {
+            return false;
+        };
+        pos += BLOCK_HEADER_SIZE + block.input_size();
+        if pos > src.len() {
+            return false;
+        }
+        compressed += usize::from(block.block_type == BlockType::Compressed);
+        if block.last {
+            let ck = 4 * usize::from(header.checksum);
+            return src.len() - pos >= ck && compressed >= gate_blocks && pos + ck >= gate_bytes;
+        }
+        if compressed >= gate_blocks && pos >= gate_bytes {
+            return true;
+        }
+    }
+}
+
 // `ZSTD_findFrameCompressedSize`: size of the (skippable) frame at the start of `src`,
 // from its block headers.
 pub(crate) fn find_frame_size(src: &[u8]) -> Result<usize, Error> {

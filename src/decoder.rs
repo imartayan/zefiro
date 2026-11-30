@@ -131,18 +131,20 @@ impl Decoder {
 
     /// Sets the threads (this one included) of [`Decoder::decompress_into`] and its variants,
     /// of [`Decoder::decompress_stream`] and of a [`Reader`](crate::Reader) made with this
-    /// decoder. The output is the same as with 1 thread (the default), which is serial; 0 uses
-    /// [`std::thread::available_parallelism`].
+    /// decoder. The output is the same as with 1 thread (the default), which is serial; 0 chooses
+    /// a default from [`std::thread::available_parallelism`] (capped to 4 for in-frame pipelining).
     ///
-    /// A frame of at least a few blocks is decoded by threads spawned for the call, frames in
-    /// order. A streamed frame of unknown or large (256 KiB or more) content size is decoded by
-    /// threads that last as long as the decoder, which reads the input a few blocks per thread
-    /// ahead of the output: see [`Decoder::decompress_stream`] for what that changes. Changing
-    /// the threads abandons a stream in progress.
+    /// Frames above the size gate are decoded by persistent worker threads kept on the decoder
+    /// (one-shot borrows the input without copying and drains workers before returning; streaming
+    /// reads ahead a few blocks per thread: see [`Decoder::decompress_stream`]). Changing the
+    /// threads abandons a stream in progress.
     #[cfg(feature = "std")]
     pub fn set_threads(&mut self, threads: usize) {
+        const AUTO_THREADS_MAX: usize = 4;
         let threads = match threads {
-            0 => std::thread::available_parallelism().map_or(1, usize::from),
+            0 => std::thread::available_parallelism()
+                .map_or(1, usize::from)
+                .min(AUTO_THREADS_MAX),
             _ => threads,
         };
         if threads != self.threads {

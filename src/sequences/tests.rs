@@ -240,9 +240,11 @@ fn run_split(
     let mut decoded = DecodedSequences::default();
     decoded.decode(state.block_tables(), stream, nb_seq)?;
     let mut repeat_offsets = state.repeat_offsets;
+    let tables = state.block_tables();
     let end = execute_decoded(
         &decoded,
-        Some(state.block_tables()),
+        tables.short_offsets,
+        tables.has_long_offsets(),
         cold,
         &mut repeat_offsets,
         &literals,

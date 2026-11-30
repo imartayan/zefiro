@@ -13,7 +13,6 @@
 //! before it, which gives the serial error, and the serial code does the rest of the frame. An
 //! item (block header and block, or checksum) cut by the end of a call's input waits in its job.
 
-use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
@@ -32,8 +31,8 @@ use crate::decoder::{
 use crate::dict::Dictionary;
 use crate::error::Error;
 use crate::frame::{
-    BLOCK_HEADER_SIZE, BlockType, FrameStart, find_frame_size, parse_block_header,
-    parse_frame_start, scan_frame,
+    BLOCK_HEADER_SIZE, BlockType, FrameStart, find_frame_size, frame_passes_gate,
+    parse_block_header, parse_frame_start,
 };
 use crate::huf::{HufDef, HufTable};
 use crate::literals::{LiteralsPlan, LiteralsState};
@@ -67,27 +66,69 @@ const HASH_LAG: usize = 8;
 // the tables: `LiteralsState::flags` and `SequencesState::flags`.
 type Flags = ([bool; 2], [bool; 5]);
 
+// Block bytes carried by a job: owned in streaming, or borrowed from the caller's input in
+// one-shot (drained by `OneShot::drop` before returning so workers never outlive the slice).
+#[derive(Debug)]
+enum BlockBytes {
+    Owned(Vec<u8>),
+    Borrowed { ptr: *const u8, len: usize },
+}
+
+// SAFETY: `Borrowed` points to immutable caller input kept alive until `OneShot::drop` drains all workers.
+unsafe impl Send for BlockBytes {}
+// SAFETY: as above.
+unsafe impl Sync for BlockBytes {}
+
+impl Default for BlockBytes {
+    fn default() -> Self {
+        Self::Owned(Vec::new())
+    }
+}
+
+impl BlockBytes {
+    fn as_slice(&self) -> &[u8] {
+        match *self {
+            Self::Owned(ref bytes) => bytes,
+            // SAFETY: `OneShot` keeps the input slice alive until all workers drain.
+            Self::Borrowed { ptr, len } => unsafe { core::slice::from_raw_parts(ptr, len) },
+        }
+    }
+
+    fn as_owned_mut(&mut self) -> &mut Vec<u8> {
+        if let Self::Borrowed { .. } = self {
+            *self = Self::Owned(Vec::new());
+        }
+        let Self::Owned(bytes) = self else {
+            unreachable!()
+        };
+        bytes
+    }
+}
+
 // A block with what the stages learn about it.
 #[derive(Debug, Default)]
-struct Job<'a> {
+struct Job {
     index: usize,
     // One-shot: the block, borrowed from the input. Streaming: the bytes copied from the input
     // for this item (block header and block, or the checksum), not all of them when the input
     // ends.
-    bytes: Cow<'a, [u8]>,
+    bytes: BlockBytes,
     // Where the block starts in `bytes`.
     body: usize,
     plan: LiteralsPlan,
     nb_seq: usize,
     stream_start: usize,
     cold: bool,
-    // The tables the block decodes with, as stage 1 knows them, and as stage 2 built them
-    // (in buffers that stay with the job).
+    // The tables the block decodes with, as stage 1 knows them, with monotonic generations
+    // so workers reuse their thread-local built tables across unchanged blocks.
     huf_def: HufDef,
+    huf_gen: u64,
     table_defs: TableDefs,
+    table_gen: [u64; 3],
     dictionary: Option<Dictionary>,
-    huf: Option<Box<HufTable>>,
-    tables: Option<Box<Tables>>,
+    // Precomputed by stage 2 for stage 3 (avoids keeping `Tables` on `Job`).
+    short_offsets: bool,
+    long_offsets: bool,
     // The states once stage 1 is done with the block.
     flags: Flags,
     // Stages 1 and 2 succeeded: the block can be executed.
@@ -96,7 +137,31 @@ struct Job<'a> {
     sequences: DecodedSequences,
 }
 
-// A finished range of the output, for the hash. Nothing writes it until the threads are joined.
+// Per-worker cached Huffman and FSE tables, reused across blocks whose generation matches.
+#[derive(Debug)]
+struct WorkerCache {
+    huf: Box<HufTable>,
+    huf_gen: u64,
+    tables: Box<Tables>,
+    table_gen: [u64; 3],
+    long_offsets: bool,
+    hash_batch: Vec<Region>,
+}
+
+impl WorkerCache {
+    fn new() -> Self {
+        Self {
+            huf: HufTable::boxed(),
+            huf_gen: 0,
+            tables: Tables::boxed(),
+            table_gen: [0; 3],
+            long_offsets: false,
+            hash_batch: Vec::new(),
+        }
+    }
+}
+
+// A finished range of the output, for the hash. Nothing writes it until the threads are drained.
 #[derive(Debug)]
 struct Region {
     start: *const u8,
@@ -105,25 +170,28 @@ struct Region {
 
 // SAFETY: the bytes are initialized and only read, by one thread at a time.
 unsafe impl Send for Region {}
+// SAFETY: `Region` is never dereferenced through `&Region` (only via `&mut Pipeline` or owned).
+unsafe impl Sync for Region {}
 
 // What the threads share: jobs move from `pending` to `decoded`.
 #[derive(Debug, Default)]
-struct Queue<'a> {
-    // Planned, by index.
-    pending: VecDeque<Job<'a>>,
-    decoded: Vec<Job<'a>>,
+struct Queue {
+    // Planned, by index; boxed so moves across queues copy 8 bytes instead of ~680.
+    pending: VecDeque<Box<Job>>,
+    #[allow(clippy::vec_box)]
+    decoded: Vec<Box<Job>>,
+    // Workers currently executing `decode_streams` on a popped job.
+    active_workers: usize,
     // The frame's XXH64 state, `None` while a thread hashes `regions` (in order) into it.
     hasher: Option<XxHash64>,
     regions: VecDeque<Region>,
-    // Finished blocks not handed to the hash yet (`HASH_LAG`).
-    lagging: VecDeque<Region>,
     // The frame is over, or the reader is dropped: nobody waits any more.
     stop: bool,
 }
 
 #[derive(Debug, Default)]
-struct Shared<'a> {
-    queue: Mutex<Queue<'a>>,
+struct Shared {
+    queue: Mutex<Queue>,
     // A job is pending, or `stop`.
     pending_or_stop: Condvar,
     // A job is decoded, the hash caught up, or `stop`.
@@ -131,16 +199,24 @@ struct Shared<'a> {
 }
 
 // Stops the threads when dropped: on the way out of the frame, or when a worker panics.
-struct Stopper<'s, 'a>(&'s Shared<'a>);
+struct Stopper<'s>(&'s Shared);
+
+// Decrements `active_workers` if a worker unwinds while decoding a job.
+struct ActiveGuard<'s>(&'s Shared, bool);
 
 // The calling thread's part: stage 1 state kept across the blocks of a frame (the current
 // table snapshots, shared by the jobs that did not change them), stage 3 state, and the
 // order of the jobs.
 #[derive(Debug, Default)]
-struct Pipeline<'a> {
-    shared: Arc<Shared<'a>>,
+struct Pipeline {
+    shared: Arc<Shared>,
     // Executed jobs, for reuse (workers never see them).
-    free: Vec<Job<'a>>,
+    #[allow(clippy::vec_box)]
+    free: Vec<Box<Job>>,
+    // Tables cached for the calling thread when it helps decode a pending job.
+    caller_cache: Option<WorkerCache>,
+    // Finished blocks not handed to the hash yet (`HASH_LAG`), caller-only.
+    lagging: VecDeque<Region>,
     window: usize,
     // Blocks planned, and taken for execution; more to plan.
     planned: usize,
@@ -178,19 +254,19 @@ struct Snapshot {
     flags: Flags,
 }
 
-// One-shot stage 1 over the input.
-struct OneShot<'a> {
-    pipeline: Pipeline<'a>,
+// One-shot stage 1 over the input, borrowing the persistent `Pipeline` and draining workers on drop.
+struct OneShot<'p, 'a> {
+    pipeline: &'p mut Pipeline,
     input: &'a [u8],
     // Next block header to plan.
     plan_pos: usize,
 }
 
-// The state of the `Decoder`'s streaming with threads: the workers, which outlive the frames,
+// The state of the `Decoder`'s threaded pipeline: persistent workers, which outlive frames,
 // and the jobs of the frame in progress.
 #[derive(Debug, Default)]
 pub(crate) struct Streaming {
-    pipeline: Pipeline<'static>,
+    pipeline: Pipeline,
     workers: Vec<JoinHandle<()>>,
     started: bool,
     // The frame in progress goes through the pipeline: its header is consumed.
@@ -205,11 +281,11 @@ pub(crate) struct Streaming {
     closing: bool,
     // The item being copied from the input (`want` bytes in all, more than `bytes` holds), and
     // what it is.
-    building: Option<Job<'static>>,
+    building: Option<Box<Job>>,
     item: Item,
     want: usize,
     // The job fed to the stream machine, and how much of it was.
-    current: Option<(Job<'static>, usize)>,
+    current: Option<(Box<Job>, usize)>,
     // Bytes of a raw or RLE item (header included) that go from the input to the machine
     // without a job, when no job is in flight.
     direct: usize,
@@ -234,42 +310,61 @@ enum Item {
 
 // Stage 3 of a block of a streamed frame, called by the stream machine.
 struct StreamBlocks<'p, 'j> {
-    pipeline: &'p mut Pipeline<'static>,
+    pipeline: &'p mut Pipeline,
     // The job being fed, none while the machine only flushes.
-    job: Option<&'j Job<'static>>,
+    job: Option<&'j Job>,
 }
 
-impl Job<'_> {
+impl Job {
     fn block(&self) -> &[u8] {
-        &self.bytes[self.body..]
+        &self.bytes.as_slice()[self.body..]
     }
 
     // Stage 2: literals into the job's buffer (raw ones stay in the block), sequences raw.
-    fn decode_streams(&mut self) -> Result<(), Error> {
-        let block = &self.bytes[self.body..];
+    // Reuses `cache`'s built tables whenever the generation matches.
+    fn decode_streams(&mut self, cache: &mut WorkerCache) -> Result<(), Error> {
+        let block = &self.bytes.as_slice()[self.body..];
         let huf = if !self.plan.is_compressed() {
             None
         } else if self.huf_def.from_dictionary {
             let entropy = self.dictionary.as_ref().and_then(Dictionary::entropy);
             Some(&*entropy.ok_or(Error::CorruptionDetected)?.huffman)
         } else {
-            let table = self.huf.get_or_insert_with(HufTable::boxed);
-            table.build(&self.huf_def)?;
-            Some(&**table)
+            if cache.huf_gen != self.huf_gen {
+                cache.huf_gen = 0;
+                cache.huf.build(&self.huf_def)?;
+                cache.huf_gen = self.huf_gen;
+            }
+            Some(&*cache.huf)
         };
         self.plan.fill(huf, block, &mut self.literals)?;
         if self.nb_seq == 0 {
             self.sequences.clear();
             return Ok(());
         }
-        let tables = self.tables.get_or_insert_with(Tables::boxed);
-        tables.build_all(&self.table_defs, self.dictionary.as_ref())?;
+        let dict = self
+            .dictionary
+            .as_ref()
+            .and_then(Dictionary::entropy)
+            .map(|e| &*e.sequences);
+        for index in 0..3 {
+            if cache.table_gen[index] != self.table_gen[index] {
+                cache.table_gen[index] = 0;
+                cache.tables.build(index, &self.table_defs[index], dict)?;
+                if index == 1 {
+                    cache.long_offsets = cache.tables.has_long_offsets();
+                }
+                cache.table_gen[index] = self.table_gen[index];
+            }
+        }
+        self.short_offsets = cache.tables.short_offsets;
+        self.long_offsets = cache.long_offsets;
         self.sequences
-            .decode(tables, &block[self.stream_start..], self.nb_seq)
+            .decode(&cache.tables, &block[self.stream_start..], self.nb_seq)
     }
 }
 
-impl Queue<'_> {
+impl Queue {
     // The hash state, if there is something to hash and nobody does.
     fn take_hasher(&mut self) -> Option<XxHash64> {
         if self.regions.is_empty() {
@@ -279,12 +374,12 @@ impl Queue<'_> {
     }
 }
 
-impl<'a> Shared<'a> {
-    fn lock(&self) -> MutexGuard<'_, Queue<'a>> {
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, Queue> {
         self.queue.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn wait<'g>(condvar: &Condvar, queue: MutexGuard<'g, Queue<'a>>) -> MutexGuard<'g, Queue<'a>> {
+    fn wait<'g>(condvar: &Condvar, queue: MutexGuard<'g, Queue>) -> MutexGuard<'g, Queue> {
         condvar.wait(queue).unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -297,6 +392,7 @@ impl<'a> Shared<'a> {
     // A worker: the hash of the finished output, else stage 2 on the pending jobs, until `stop`.
     fn work(&self) {
         let _stopper = Stopper(self);
+        let mut cache = WorkerCache::new();
         loop {
             let mut queue = self.lock();
             if queue.stop {
@@ -304,11 +400,17 @@ impl<'a> Shared<'a> {
             }
             if let Some(hasher) = queue.take_hasher() {
                 drop(queue);
-                self.hash(hasher);
+                self.hash(hasher, &mut cache.hash_batch);
             } else if let Some(mut job) = queue.pending.pop_front() {
+                queue.active_workers += 1;
                 drop(queue);
-                job.usable = job.decode_streams().is_ok();
-                self.lock().decoded.push(job);
+                let mut active = ActiveGuard(self, true);
+                job.usable = job.decode_streams(&mut cache).is_ok();
+                let mut queue = self.lock();
+                queue.decoded.push(job);
+                queue.active_workers -= 1;
+                active.1 = false;
+                drop(queue);
                 self.decoded_or_stop.notify_one();
             } else {
                 drop(Self::wait(&self.pending_or_stop, queue));
@@ -316,30 +418,42 @@ impl<'a> Shared<'a> {
         }
     }
 
-    // Hashes the queued regions, then gives the state back.
-    fn hash(&self, mut hasher: XxHash64) {
+    // Hashes the queued regions in batches, then gives the state back.
+    fn hash(&self, mut hasher: XxHash64, batch: &mut Vec<Region>) {
         loop {
             let mut queue = self.lock();
-            let Some(region) = queue.regions.pop_front() else {
+            if queue.regions.is_empty() {
                 queue.hasher = Some(hasher);
                 drop(queue);
                 self.decoded_or_stop.notify_one();
                 return;
-            };
+            }
+            batch.extend(queue.regions.drain(..));
             drop(queue);
-            // SAFETY: `Region`.
-            hasher.write(unsafe { core::slice::from_raw_parts(region.start, region.len) });
+            for region in batch.drain(..) {
+                // SAFETY: `Region`.
+                hasher.write(unsafe { core::slice::from_raw_parts(region.start, region.len) });
+            }
         }
     }
 }
 
-impl Drop for Stopper<'_, '_> {
+impl Drop for Stopper<'_> {
     fn drop(&mut self) {
         self.0.stop();
     }
 }
 
-impl<'a> Pipeline<'a> {
+impl Drop for ActiveGuard<'_> {
+    fn drop(&mut self) {
+        if self.1 {
+            self.0.lock().active_workers -= 1;
+            self.0.decoded_or_stop.notify_all();
+        }
+    }
+}
+
+impl Pipeline {
     // The serial code takes over: stage 1 must not touch the states any more.
     const fn go_serial(&mut self) {
         self.serial = true;
@@ -361,6 +475,7 @@ impl<'a> Pipeline<'a> {
 
     // The frame's jobs not executed, and the ones the workers return late, are dropped.
     fn discard_jobs(&mut self) {
+        self.lagging.clear();
         self.executed = self.planned;
         self.frame_start = self.planned;
         let (pending, decoded) = {
@@ -378,29 +493,31 @@ impl<'a> Pipeline<'a> {
     // depend on the output room are stage 3's.
     fn read_headers(
         &self,
-        job: &mut Job<'a>,
+        job: &mut Job,
         literals: &mut LiteralsState,
         sequences: &mut SequencesState,
     ) -> Result<(), Error> {
         let block_size_max = self.block_size_max;
-        let block = &job.bytes[job.body..];
+        let block = &job.bytes.as_slice()[job.body..];
         if block.len() > block_size_max {
             return Err(Error::SrcSizeWrong);
         }
         job.plan = literals.plan::<false>(block, block_size_max, block_size_max)?;
         job.huf_def = *literals.def();
+        job.huf_gen = literals.def_gen();
         let (nb_seq, stream) = sequences.read_header::<false>(&block[job.plan.section_size..])?;
         job.nb_seq = nb_seq;
         job.stream_start = block.len() - stream.len();
         job.cold = sequences.begin_block(nb_seq);
         job.table_defs = *sequences.defs();
+        job.table_gen = sequences.def_gen();
         job.dictionary.clone_from(&self.dictionary);
         job.flags = (literals.flags(), sequences.flags());
         Ok(())
     }
 
     // Queues a planned block for stage 2, or as done if it needs none.
-    fn submit(&mut self, mut job: Job<'a>, needs_stage_2: bool) {
+    fn submit(&mut self, mut job: Box<Job>, needs_stage_2: bool) {
         job.index = self.planned;
         job.usable = false;
         self.planned += 1;
@@ -417,7 +534,7 @@ impl<'a> Pipeline<'a> {
     // The job of the next block to execute, once its stage 2 is done. With `wait`, takes a
     // pending job to decode itself rather than wait; `None` if no block is planned, or a worker
     // died. Without, `None` also if the job is not decoded yet.
-    fn next_decoded(&mut self, wait: bool) -> Option<Job<'a>> {
+    fn next_decoded(&mut self, wait: bool) -> Option<Box<Job>> {
         if self.executed == self.planned {
             return None;
         }
@@ -432,14 +549,16 @@ impl<'a> Pipeline<'a> {
             let Some(mut job) = queue.pending.pop_front() else {
                 if let Some(hasher) = queue.take_hasher() {
                     drop(queue);
-                    self.shared.hash(hasher);
+                    let cache = self.caller_cache.get_or_insert_with(WorkerCache::new);
+                    self.shared.hash(hasher, &mut cache.hash_batch);
                 } else {
                     drop(Shared::wait(&self.shared.decoded_or_stop, queue));
                 }
                 continue;
             };
             drop(queue);
-            job.usable = job.decode_streams().is_ok();
+            let cache = self.caller_cache.get_or_insert_with(WorkerCache::new);
+            job.usable = job.decode_streams(cache).is_ok();
             if job.index == self.executed {
                 break job;
             }
@@ -452,7 +571,7 @@ impl<'a> Pipeline<'a> {
     // Stage 3, with the room checks of the serial `decode` and `read_header` callers.
     fn execute(
         &mut self,
-        job: &Job<'_>,
+        job: &Job,
         output: Output,
         start: usize,
         history: History<'_>,
@@ -467,7 +586,8 @@ impl<'a> Pipeline<'a> {
         let mut repeat_offsets = self.repeat_offsets;
         let end = execute_decoded(
             &job.sequences,
-            job.tables.as_deref(),
+            job.short_offsets,
+            job.long_offsets,
             job.cold,
             &mut repeat_offsets,
             &literals,
@@ -483,18 +603,7 @@ impl<'a> Pipeline<'a> {
         if !self.offload_hash {
             return hash_in_place(checksum, output, start, len);
         }
-        let mut queue = self.shared.lock();
-        if !self.hashing {
-            self.hashing = true;
-            queue.hasher = Some(mem::take(checksum));
-        }
-        let Queue {
-            pending,
-            regions,
-            lagging,
-            ..
-        } = &mut *queue;
-        lagging.push_back(Region {
+        self.lagging.push_back(Region {
             // SAFETY: the block ends within `output`.
             start: unsafe { output.base.add(start) },
             len,
@@ -508,10 +617,18 @@ impl<'a> Pipeline<'a> {
         let room = (output.len - start - len) / self.block_size_max.max(1);
         let progress = (self.executed - self.frame_start) / 4;
         let lag = HASH_LAG.min(to_execute).min(room).min(progress);
+        if self.hashing && self.lagging.len() <= lag {
+            return;
+        }
+        let mut queue = self.shared.lock();
+        if !self.hashing {
+            self.hashing = true;
+            queue.hasher = Some(mem::take(checksum));
+        }
         // Near the end, workers with no job pending may sleep until one is.
-        let wake = to_execute < HASH_LAG && lagging.len() > lag && pending.is_empty();
-        while lagging.len() > lag {
-            regions.extend(lagging.pop_front());
+        let wake = to_execute < HASH_LAG && self.lagging.len() > lag && queue.pending.is_empty();
+        while self.lagging.len() > lag {
+            queue.regions.extend(self.lagging.pop_front());
         }
         drop(queue);
         if wake {
@@ -524,12 +641,9 @@ impl<'a> Pipeline<'a> {
         if !mem::take(&mut self.hashing) {
             return;
         }
-        let mut queue = self.shared.lock();
-        let Queue {
-            regions, lagging, ..
-        } = &mut *queue;
-        regions.extend(lagging.drain(..));
-        drop(queue);
+        if !self.lagging.is_empty() {
+            self.shared.lock().regions.extend(self.lagging.drain(..));
+        }
         loop {
             let mut queue = self.shared.lock();
             if queue.stop {
@@ -545,20 +659,46 @@ impl<'a> Pipeline<'a> {
                 *checksum = hasher;
                 return;
             }
-            self.shared.hash(hasher);
+            let cache = self.caller_cache.get_or_insert_with(WorkerCache::new);
+            self.shared.hash(hasher, &mut cache.hash_batch);
+        }
+    }
+
+    // Drains all in-flight jobs and hash regions from persistent workers before one-shot returns
+    // so borrowed input/output pointers are never dereferenced after the call ends.
+    fn drain_one_shot(&mut self) {
+        self.lagging.clear();
+        let mut queue = self.shared.lock();
+        self.free.extend(queue.pending.drain(..));
+        if self.hashing {
+            queue.regions.clear();
+        }
+        while queue.active_workers > 0 || (self.hashing && queue.hasher.is_none() && !queue.stop) {
+            queue = Shared::wait(&self.shared.decoded_or_stop, queue);
+        }
+        self.free.append(&mut queue.decoded);
+        if self.hashing {
+            queue.hasher = None;
+            self.hashing = false;
+        }
+        drop(queue);
+        self.executed = self.planned;
+        self.frame_start = self.planned;
+        for job in &mut self.free {
+            if matches!(job.bytes, BlockBytes::Borrowed { .. }) {
+                job.bytes = BlockBytes::default();
+            }
         }
     }
 }
 
-impl<'a> OneShot<'a> {
-    fn new(shared: Arc<Shared<'a>>, input: &'a [u8], threads: usize) -> Self {
-        let pipeline = Pipeline {
-            shared,
-            window: WINDOW_PER_THREAD * threads.min(WINDOW_MAX_THREADS),
-            offload_hash: threads >= HASH_OFFLOAD_MIN_THREADS,
-            planning: true,
-            ..Pipeline::default()
-        };
+impl<'p, 'a> OneShot<'p, 'a> {
+    fn new(pipeline: &'p mut Pipeline, input: &'a [u8]) -> Self {
+        pipeline.discard_jobs();
+        pipeline.planning = true;
+        pipeline.serial = false;
+        pipeline.staging = true;
+        pipeline.hashing = false;
         Self {
             pipeline,
             input,
@@ -584,7 +724,10 @@ impl<'a> OneShot<'a> {
             return Ok(());
         }
         let mut job = self.pipeline.free.pop().unwrap_or_default();
-        job.bytes = Cow::Borrowed(body);
+        job.bytes = BlockBytes::Borrowed {
+            ptr: body.as_ptr(),
+            len: body.len(),
+        };
         job.body = 0;
         self.pipeline.read_headers(&mut job, literals, sequences)?;
         self.pipeline.submit(job, true);
@@ -592,7 +735,13 @@ impl<'a> OneShot<'a> {
     }
 }
 
-impl BlockDecoder for OneShot<'_> {
+impl Drop for OneShot<'_, '_> {
+    fn drop(&mut self) {
+        self.pipeline.drain_one_shot();
+    }
+}
+
+impl BlockDecoder for OneShot<'_, '_> {
     fn start_frame(&mut self, sequences: &SequencesState, start: usize) {
         self.plan_pos = start;
         self.pipeline.repeat_offsets = sequences.repeat_offsets();
@@ -745,9 +894,10 @@ impl Streaming {
                     // The closing item is complete only with its last byte, which the caller
                     // has not offered again.
                     let last = withhold && self.pipeline.executed == self.pipeline.planned;
+                    let bytes = job.bytes.as_slice();
                     (
-                        &job.bytes[*position..job.bytes.len() - usize::from(last)],
-                        Some(job),
+                        &bytes[*position..bytes.len() - usize::from(last)],
+                        Some(&**job),
                     )
                 }
                 None => continue,
@@ -769,7 +919,7 @@ impl Streaming {
                 self.direct -= fed.consumed;
             } else if let Some((job, position)) = self.current.as_mut() {
                 *position += fed.consumed;
-                if *position == job.bytes.len()
+                if *position == job.bytes.as_slice().len()
                     && let Some((job, _)) = self.current.take()
                 {
                     self.pipeline.free.push(job);
@@ -961,21 +1111,20 @@ impl Streaming {
                     (Item::BlockHeader, BLOCK_HEADER_SIZE)
                 };
                 let mut job = pipeline.free.pop().unwrap_or_default();
-                job.bytes.to_mut().clear();
+                job.bytes.as_owned_mut().clear();
                 job.body = BLOCK_HEADER_SIZE;
                 job
             });
-            let copied = (self.want - job.bytes.len()).min(input.len() - taken);
-            job.bytes
-                .to_mut()
-                .extend_from_slice(&input[taken..taken + copied]);
+            let bytes = job.bytes.as_owned_mut();
+            let copied = (self.want - bytes.len()).min(input.len() - taken);
+            bytes.extend_from_slice(&input[taken..taken + copied]);
             taken += copied;
-            if job.bytes.len() < self.want {
+            if bytes.len() < self.want {
                 self.building = Some(job);
                 break;
             }
             match self.item {
-                Item::BlockHeader => match parse_block_header(&job.bytes) {
+                Item::BlockHeader => match parse_block_header(job.bytes.as_slice()) {
                     Ok(block) if block.input_size() <= pipeline.block_size_max => {
                         self.checksum_next = block.last && self.has_checksum;
                         self.frame_ends = block.last && !self.has_checksum;
@@ -1099,9 +1248,7 @@ impl Decoder {
         let (gate_blocks, gate_bytes) = (0, self.gate_bytes);
         #[cfg(not(test))]
         let (gate_blocks, gate_bytes) = (GATE_BLOCKS, GATE_BYTES);
-        let passes_gate = scan_frame(input)
-            .is_ok_and(|(info, blocks)| blocks >= gate_blocks && info.compressed_len >= gate_bytes);
-        if !passes_gate {
+        if !frame_passes_gate(input, gate_blocks, gate_bytes) {
             return self.decompress_frame(input, output, &mut SerialBlocks);
         }
         let flags = (
@@ -1123,33 +1270,29 @@ impl Decoder {
         self.decompress_frame(input, output, &mut SerialBlocks)
     }
 
-    // With the workers that could be spawned (all of `threads - 1`, except where threads are
-    // unavailable): serial if there are none.
+    // Reuses the decoder's persistent workers and recycled job scratch, borrowing `input`
+    // without copying; `OneShot::drop` drains all workers before returning.
     fn decompress_frame_pipeline(
         &mut self,
         input: &[u8],
         output: &mut [mem::MaybeUninit<u8>],
     ) -> Result<(usize, usize), Error> {
-        let shared = Arc::<Shared<'_>>::default();
-        thread::scope(|scope| {
-            let _stopper = Stopper(&shared);
-            let workers = (1..self.threads)
-                .take_while(|_| {
-                    thread::Builder::new()
-                        .spawn_scoped(scope, || shared.work())
-                        .is_ok()
-                })
-                .count();
-            if workers == 0 {
-                return self.decompress_frame(input, output, &mut SerialBlocks);
-            }
+        let mut streaming = self.streaming.take().unwrap_or_default();
+        if streaming.engaged {
+            streaming.abandon(self);
+        }
+        let result = if streaming.start_workers(self.threads) {
             #[cfg(test)]
             {
                 self.pipelined_frames += 1;
             }
-            let mut pipeline = OneShot::new(Arc::clone(&shared), input, workers + 1);
-            self.decompress_frame(input, output, &mut pipeline)
-        })
+            let mut one_shot = OneShot::new(&mut streaming.pipeline, input);
+            self.decompress_frame(input, output, &mut one_shot)
+        } else {
+            self.decompress_frame(input, output, &mut SerialBlocks)
+        };
+        self.streaming = Some(streaming);
+        result
     }
 }
 

@@ -37,8 +37,9 @@ pub(crate) struct LiteralsState {
     dictionary: Option<Dictionary>,
     // The table to repeat is the dictionary's, not copied into `table`.
     in_dictionary: bool,
-    // What `table` is built from.
+    // What `table` is built from, and a monotonic generation bumped whenever `def` changes.
     def: HufDef,
+    def_gen: u64,
 }
 
 // What a section needs once its header and tree description are read: the literals are written
@@ -71,6 +72,7 @@ impl LiteralsState {
             dictionary: None,
             in_dictionary: false,
             def: HufDef::default(),
+            def_gen: 0,
         }
     }
 
@@ -184,13 +186,17 @@ impl LiteralsState {
                 .def
                 .read(stream, (!single_stream).then_some(len))
                 .map_err(|_| Error::CorruptionDetected)?;
+            self.def_gen += 1;
             if BUILD {
                 self.table
                     .build(&self.def)
                     .map_err(|_| Error::CorruptionDetected)?;
             }
         } else if !single_stream {
-            self.def.scaled = true;
+            if !self.def.scaled {
+                self.def.scaled = true;
+                self.def_gen += 1;
+            }
             if BUILD {
                 self.table.scale_x1_for_four_streams();
             }
@@ -209,6 +215,10 @@ impl LiteralsState {
 
     pub(crate) const fn def(&self) -> &HufDef {
         &self.def
+    }
+
+    pub(crate) const fn def_gen(&self) -> u64 {
+        self.def_gen
     }
 
     // What the sections so far left besides the table: a table can be repeated, and it is the

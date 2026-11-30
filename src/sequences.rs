@@ -60,8 +60,9 @@ pub(crate) struct SequencesState {
     dictionary: Option<Dictionary>,
     // Per table (ll, of, ml): the table is the dictionary's, not copied into `tables`.
     in_dictionary: [bool; 3],
-    // What `tables` are built from.
+    // What `tables` are built from, and monotonic generations bumped when a table changes.
     defs: TableDefs,
+    def_gen: [u64; 3],
     // libzstd's `ddictIsCold`: the first block after a dictionary was (re)loaded takes the
     // prefetching loop, and whether its `dictEnd` is still the dictionary's end, which a
     // ring restart changes.
@@ -76,8 +77,7 @@ pub(crate) struct Tables {
     ml: FseTable<ML_CELLS>,
     // Per table (ll, of, ml): the cells are not a copy of the predefined table.
     custom: [bool; 3],
-    // Many offset codes of `of` are short (`short_offset_share`).
-    short_offsets: bool,
+    pub(crate) short_offsets: bool,
 }
 
 // How stage 1 of the split path knows a table: not built, only what it is built from.
@@ -317,7 +317,11 @@ impl Tables {
         }
     }
 
-    // Builds the tables `defs` define (stage 2 of the split path), whatever they held.
+    pub(crate) fn has_long_offsets(&self) -> bool {
+        long_offset_share(&self.of) >= LONG_OFFSET_SHARE_MIN
+    }
+
+    // Builds the tables `defs` define (fallback restore), whatever they held.
     pub(crate) fn build_all(
         &mut self,
         defs: &TableDefs,
@@ -343,6 +347,7 @@ impl SequencesState {
             dictionary: None,
             in_dictionary: [false; 3],
             defs: TableDefs::default(),
+            def_gen: [0; 3],
             dictionary_is_cold: false,
             dictionary_end_kept: false,
         }
@@ -358,8 +363,9 @@ impl SequencesState {
         self.has_tables = entropy.is_some();
         self.repeat_offsets = entropy.map_or(INITIAL_REPEAT_OFFSETS, |e| e.repeat_offsets);
         self.in_dictionary = [entropy.is_some(); 3];
-        for def in &mut self.defs {
+        for (def, g) in self.defs.iter_mut().zip(&mut self.def_gen) {
             def.kind = TableKind::Dictionary;
+            *g += 1;
         }
         if entropy.is_some() {
             self.tables.custom = [true; 3];
@@ -431,6 +437,7 @@ impl SequencesState {
             max_log,
         };
         let used = describe_table(spec, src, &mut self.defs[INDEX])?;
+        self.def_gen[INDEX] += 1;
         if BUILD {
             let dictionary = dictionary_tables(self.dictionary.as_ref());
             self.tables.build(INDEX, &self.defs[INDEX], dictionary)?;
@@ -455,6 +462,10 @@ impl SequencesState {
 
     pub(crate) const fn defs(&self) -> &TableDefs {
         &self.defs
+    }
+
+    pub(crate) const fn def_gen(&self) -> [u64; 3] {
+        self.def_gen
     }
 
     // Back to the state `flags`, `repeat_offsets` and `defs` (the tables of the last block)
@@ -503,8 +514,16 @@ impl SequencesState {
             let tables = self.block_tables();
             let repeat_offsets = self.repeat_offsets;
             let decoder = || SequenceDecoder::new(stream, tables, repeat_offsets);
-            (op, literal_pos, self.repeat_offsets) =
-                run_block(decoder, tables, cold, nb_seq, literals, out, place)?;
+            (op, literal_pos, self.repeat_offsets) = run_block(
+                decoder,
+                tables.short_offsets,
+                || tables.has_long_offsets(),
+                cold,
+                nb_seq,
+                literals,
+                out,
+                place,
+            )?;
         }
         finish_block(literals, literal_pos, op, out, place)
     }
@@ -550,11 +569,13 @@ impl DecodedSequences {
 }
 
 // Stage 3: resolves the offsets of `decoded` against `repeat_offsets` and executes it, then
-// copies the remaining literals. `tables` are the block's, `cold` is `begin_block`'s. Returns
-// the position after the block's output.
+// copies the remaining literals. `cold` is `begin_block`'s. Returns the position after the
+// block's output.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_decoded(
     decoded: &DecodedSequences,
-    tables: Option<&Tables>,
+    short_offsets: bool,
+    long_offsets: bool,
     cold: bool,
     repeat_offsets: &mut [u32; 3],
     literals: &Literals<'_>,
@@ -562,7 +583,7 @@ pub(crate) fn execute_decoded(
     place: &Placement<'_>,
 ) -> Result<usize, Error> {
     let (mut op, mut literal_pos) = (place.range.start, 0);
-    if let Some(tables) = tables.filter(|_| !decoded.raw.is_empty()) {
+    if !decoded.raw.is_empty() {
         let [rep0, rep1, rep2] = repeat_offsets.map(|offset| offset.wrapping_sub(REL_BIAS));
         let source = || {
             Ok(Buffered {
@@ -573,7 +594,8 @@ pub(crate) fn execute_decoded(
         };
         (op, literal_pos, *repeat_offsets) = run_block(
             source,
-            tables,
+            short_offsets,
+            || long_offsets,
             cold,
             decoded.raw.len(),
             literals,
@@ -586,19 +608,19 @@ pub(crate) fn execute_decoded(
 
 // Picks the loop of a block (`ZSTD_decompressSequences*`) and runs it. Returns the output and
 // literals positions and the repeat offsets after it.
+#[allow(clippy::too_many_arguments)]
 fn run_block<S: Source>(
     source: impl FnOnce() -> Result<S, Error>,
-    tables: &Tables,
+    short_offsets: bool,
+    long_offsets: impl FnOnce() -> bool,
     cold: bool,
     nb_seq: usize,
     literals: &Literals<'_>,
     out: Output,
     place: &Placement<'_>,
 ) -> Result<(usize, usize, [u32; 3]), Error> {
-    let prefetch = cold
-        || nb_seq > LOOKAHEAD
-            && place.total_history > PREFETCH_HISTORY_MIN
-            && long_offset_share(&tables.of) >= LONG_OFFSET_SHARE_MIN;
+    let prefetch =
+        cold || nb_seq > LOOKAHEAD && place.total_history > PREFETCH_HISTORY_MIN && long_offsets();
     // Blocks reaching the previous ring segment always use the portable kernel.
     if place.ext.len() > 0 {
         if prefetch {
@@ -608,7 +630,7 @@ fn run_block<S: Source>(
         }
     } else if prefetch {
         run_sequences::<S, Portable, true, false>(source, nb_seq, literals, out, place)
-    } else if tables.short_offsets {
+    } else if short_offsets {
         run_sequences::<S, ShortOffsets, false, false>(source, nb_seq, literals, out, place)
     } else {
         run_sequences::<S, Portable, false, false>(source, nb_seq, literals, out, place)

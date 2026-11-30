@@ -239,3 +239,51 @@ fn an_error_restarts_at_the_next_frame() {
     let progress = decoder.decompress_stream(&good, &mut output).unwrap();
     assert_eq!((progress.written, progress.frame_done), (3, true));
 }
+
+#[test]
+fn empty_non_raw_blocks_and_empty_last_block_size_mismatch_are_corruption() {
+    let mut output = [0; 16];
+    // Empty compressed block (block_type = 2, size = 0) is corruption in libzstd 1.6.0.
+    let empty_compressed = frame(WINDOW_1K, &[block(true, 2, 0, b"")]);
+    assert_eq!(
+        Decoder::new().decompress_stream(&empty_compressed, &mut output),
+        Err(Error::CorruptionDetected)
+    );
+    // Declared content size 5, followed by a 2-byte raw block and an empty last raw block.
+    let mismatch = sized_frame(5, &[block(false, RAW, 2, b"ab"), block(true, RAW, 0, b"")]);
+    let mut decoder = Decoder::new();
+    // Split header so the single-pass shortcut does not run.
+    assert!(
+        decoder
+            .decompress_stream(&mismatch[..2], &mut output)
+            .is_ok()
+    );
+    assert_eq!(
+        decoder.decompress_stream(&mismatch[2..], &mut output),
+        Err(Error::CorruptionDetected)
+    );
+}
+
+#[test]
+fn dictionary_expires_after_a_full_window_in_streaming() {
+    let dict = crate::Dictionary::new(&[b'D'; 64]).unwrap();
+    // 1 KiB window: first block writes 1024 raw bytes (>= window_size), second block tries
+    // to match 1 byte into the dictionary (offset 1025 -> offset_value 1028 = 1024 + 4).
+    // RLE sequences: count = 1, modes = 0x54 (LL=RLE, OF=RLE, ML=RLE), symbols (0, 10, 0).
+    // 10 extra bits for value 4 (0b00_0000_0100) + end-mark bit 1 -> 0b100_0000_0100 = 0x0404.
+    let seq = [1u8, 0x54, 0, 10, 0, 0x04, 0x04];
+    let cblock = [0u8, seq[0], seq[1], seq[2], seq[3], seq[4], seq[5], seq[6]];
+    let input = frame(
+        WINDOW_1K,
+        &[
+            block(false, RAW, 1024, &[b'A'; 1024]),
+            block(true, 2, cblock.len(), &cblock),
+        ],
+    );
+    let mut decoder = Decoder::new();
+    decoder.set_dictionary(Some(&dict));
+    assert_eq!(
+        stream(&mut decoder, &input, 4096, 4096),
+        Err(Error::CorruptionDetected)
+    );
+}

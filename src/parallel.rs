@@ -201,9 +201,6 @@ struct Shared {
 // Stops the threads when dropped: on the way out of the frame, or when a worker panics.
 struct Stopper<'s>(&'s Shared);
 
-// Decrements `active_workers` if a worker unwinds while decoding a job.
-struct ActiveGuard<'s>(&'s Shared, bool);
-
 // The calling thread's part: stage 1 state kept across the blocks of a frame (the current
 // table snapshots, shared by the jobs that did not change them), stage 3 state, and the
 // order of the jobs.
@@ -367,10 +364,7 @@ impl Job {
 impl Queue {
     // The hash state, if there is something to hash and nobody does.
     fn take_hasher(&mut self) -> Option<XxHash64> {
-        if self.regions.is_empty() {
-            return None;
-        }
-        self.hasher.take()
+        (!self.regions.is_empty()).then(|| self.hasher.take())?
     }
 }
 
@@ -404,12 +398,10 @@ impl Shared {
             } else if let Some(mut job) = queue.pending.pop_front() {
                 queue.active_workers += 1;
                 drop(queue);
-                let mut active = ActiveGuard(self, true);
                 job.usable = job.decode_streams(&mut cache).is_ok();
                 let mut queue = self.lock();
                 queue.decoded.push(job);
                 queue.active_workers -= 1;
-                active.1 = false;
                 drop(queue);
                 self.decoded_or_stop.notify_one();
             } else {
@@ -444,15 +436,6 @@ impl Drop for Stopper<'_> {
     }
 }
 
-impl Drop for ActiveGuard<'_> {
-    fn drop(&mut self) {
-        if self.1 {
-            self.0.lock().active_workers -= 1;
-            self.0.decoded_or_stop.notify_all();
-        }
-    }
-}
-
 impl Pipeline {
     // The serial code takes over: stage 1 must not touch the states any more.
     const fn go_serial(&mut self) {
@@ -473,16 +456,29 @@ impl Pipeline {
         self.go_serial();
     }
 
-    // The frame's jobs not executed, and the ones the workers return late, are dropped.
-    fn discard_jobs(&mut self) {
+    // The frame's jobs not executed are dropped. With `drain`, also waits for persistent
+    // workers and drops borrowed slices before one-shot returns.
+    fn discard_jobs(&mut self, drain: bool) {
         self.lagging.clear();
-        self.executed = self.planned;
-        self.frame_start = self.planned;
-        let (pending, decoded) = {
-            let mut queue = self.shared.lock();
-            (mem::take(&mut queue.pending), mem::take(&mut queue.decoded))
-        };
-        self.free.extend(pending.into_iter().chain(decoded));
+        let mut queue = self.shared.lock();
+        self.free.extend(queue.pending.drain(..));
+        if drain {
+            queue.regions.clear();
+            while !queue.stop
+                && (queue.active_workers > 0 || (self.hashing && queue.hasher.is_none()))
+            {
+                queue = Shared::wait(&self.shared.decoded_or_stop, queue);
+            }
+            (queue.hasher, self.hashing) = (None, false);
+        }
+        self.free.append(&mut queue.decoded);
+        drop(queue);
+        (self.executed, self.frame_start) = (self.planned, self.planned);
+        if drain {
+            for job in &mut self.free {
+                job.bytes.as_owned_mut().clear();
+            }
+        }
     }
 
     const fn has_room(&self) -> bool {
@@ -664,41 +660,15 @@ impl Pipeline {
         }
     }
 
-    // Drains all in-flight jobs and hash regions from persistent workers before one-shot returns
-    // so borrowed input/output pointers are never dereferenced after the call ends.
-    fn drain_one_shot(&mut self) {
-        self.lagging.clear();
-        let mut queue = self.shared.lock();
-        self.free.extend(queue.pending.drain(..));
-        if self.hashing {
-            queue.regions.clear();
-        }
-        while queue.active_workers > 0 || (self.hashing && queue.hasher.is_none() && !queue.stop) {
-            queue = Shared::wait(&self.shared.decoded_or_stop, queue);
-        }
-        self.free.append(&mut queue.decoded);
-        if self.hashing {
-            queue.hasher = None;
-            self.hashing = false;
-        }
-        drop(queue);
-        self.executed = self.planned;
-        self.frame_start = self.planned;
-        for job in &mut self.free {
-            if matches!(job.bytes, BlockBytes::Borrowed { .. }) {
-                job.bytes = BlockBytes::default();
-            }
-        }
+    fn reset_for_frame(&mut self) {
+        self.discard_jobs(false);
+        (self.planning, self.serial, self.staging, self.hashing) = (true, false, true, false);
     }
 }
 
 impl<'p, 'a> OneShot<'p, 'a> {
     fn new(pipeline: &'p mut Pipeline, input: &'a [u8]) -> Self {
-        pipeline.discard_jobs();
-        pipeline.planning = true;
-        pipeline.serial = false;
-        pipeline.staging = true;
-        pipeline.hashing = false;
+        pipeline.reset_for_frame();
         Self {
             pipeline,
             input,
@@ -737,7 +707,7 @@ impl<'p, 'a> OneShot<'p, 'a> {
 
 impl Drop for OneShot<'_, '_> {
     fn drop(&mut self) {
-        self.pipeline.drain_one_shot();
+        self.pipeline.discard_jobs(true);
     }
 }
 
@@ -1035,10 +1005,7 @@ impl Streaming {
         let used = header.header_size - held;
         decoder.decompress_stream_with(&input[..used], &mut [], &mut SerialBlocks)?;
         let pipeline = &mut self.pipeline;
-        pipeline.discard_jobs();
-        pipeline.planning = true;
-        pipeline.serial = false;
-        pipeline.staging = true;
+        pipeline.reset_for_frame();
         pipeline.dictionary = decoder.sequences.dictionary().cloned();
         pipeline.repeat_offsets = decoder.sequences.repeat_offsets();
         pipeline.block_size_max = decoder.stream.block_size_max();
@@ -1081,19 +1048,17 @@ impl Streaming {
     // Leaves the frame: the serial code (or nobody) goes on. Jobs not executed are dropped
     // (after an error or a reset), and the hash state is back in the decoder.
     fn abandon(&mut self, decoder: &mut Decoder) {
-        let pipeline = &mut self.pipeline;
-        pipeline.go_serial();
-        pipeline.finish_checksum(&mut decoder.checksum);
-        pipeline.discard_jobs();
-        if let Some((job, _)) = self.current.take() {
-            pipeline.free.push(job);
-        }
-        if let Some(job) = self.building.take() {
-            pipeline.free.push(job);
-        }
-        self.direct = 0;
-        self.closing = false;
-        self.engaged = false;
+        self.pipeline.go_serial();
+        self.pipeline.finish_checksum(&mut decoder.checksum);
+        self.pipeline.discard_jobs(false);
+        self.pipeline.free.extend(
+            self.current
+                .take()
+                .map(|(j, _)| j)
+                .into_iter()
+                .chain(self.building.take()),
+        );
+        (self.direct, self.closing, self.engaged) = (0, false, false);
     }
 
     // Stage 1 of the items of the frame, as far as `input` and the window allow: the bytes are
@@ -1255,28 +1220,6 @@ impl Decoder {
             self.sequences.dictionary_is_cold,
             self.sequences.dictionary_end_kept,
         );
-        let result = self.decompress_frame_pipeline(input, output);
-        if result.is_ok() {
-            return result;
-        }
-        (
-            self.sequences.dictionary_is_cold,
-            self.sequences.dictionary_end_kept,
-        ) = flags;
-        #[cfg(test)]
-        {
-            self.redone_frames += 1;
-        }
-        self.decompress_frame(input, output, &mut SerialBlocks)
-    }
-
-    // Reuses the decoder's persistent workers and recycled job scratch, borrowing `input`
-    // without copying; `OneShot::drop` drains all workers before returning.
-    fn decompress_frame_pipeline(
-        &mut self,
-        input: &[u8],
-        output: &mut [mem::MaybeUninit<u8>],
-    ) -> Result<(usize, usize), Error> {
         let mut streaming = self.streaming.take().unwrap_or_default();
         if streaming.engaged {
             streaming.abandon(self);
@@ -1292,7 +1235,18 @@ impl Decoder {
             self.decompress_frame(input, output, &mut SerialBlocks)
         };
         self.streaming = Some(streaming);
-        result
+        if result.is_ok() {
+            return result;
+        }
+        (
+            self.sequences.dictionary_is_cold,
+            self.sequences.dictionary_end_kept,
+        ) = flags;
+        #[cfg(test)]
+        {
+            self.redone_frames += 1;
+        }
+        self.decompress_frame(input, output, &mut SerialBlocks)
     }
 }
 

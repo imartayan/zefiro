@@ -173,14 +173,9 @@ pub(crate) fn skippable_frame_size(src: &[u8]) -> Result<usize, Error> {
     if src.len() < SKIPPABLE_HEADER_SIZE {
         return Err(Error::SrcSizeWrong);
     }
-    let content_size = read_le32(src, 4);
-    if content_size
+    let size = read_le32(src, 4)
         .checked_add(SKIPPABLE_HEADER_SIZE as u32)
-        .is_none()
-    {
-        return Err(Error::FrameParameterUnsupported);
-    }
-    let size = SKIPPABLE_HEADER_SIZE + content_size as usize;
+        .ok_or(Error::FrameParameterUnsupported)? as usize;
     if size > src.len() {
         return Err(Error::SrcSizeWrong);
     }
@@ -216,22 +211,34 @@ impl FrameInfo {
 
 // `FrameInfo::parse` and the number of compressed blocks of the frame.
 pub(crate) fn scan_frame(src: &[u8]) -> Result<(FrameInfo, usize), Error> {
+    scan_frame_gated(src, None)
+}
+
+// Fast gate check for one-shot pipelining: returns true once the frame has at least
+// `gate_blocks` compressed blocks and `gate_bytes` bytes, without walking the remaining blocks.
+pub(crate) fn frame_passes_gate(src: &[u8], gate_blocks: usize, gate_bytes: usize) -> bool {
+    scan_frame_gated(src, Some((gate_blocks, gate_bytes))).is_ok_and(|(info, c)| {
+        !info.is_skippable && c >= gate_blocks && info.compressed_len >= gate_bytes
+    })
+}
+
+fn scan_frame_gated(src: &[u8], gate: Option<(usize, usize)>) -> Result<(FrameInfo, usize), Error> {
     if is_skippable_magic(src) {
         let compressed_len = skippable_frame_size(src)?;
-        let info = FrameInfo {
-            compressed_len,
-            content_len: Some(0),
-            max_uncompressed_len: 0,
-            is_skippable: true,
-        };
-        return Ok((info, 0));
+        return Ok((
+            FrameInfo {
+                compressed_len,
+                content_len: Some(0),
+                max_uncompressed_len: 0,
+                is_skippable: true,
+            },
+            0,
+        ));
     }
     let FrameStart::Frame(header) = parse_frame_start(src)? else {
         return Err(Error::SrcSizeWrong);
     };
-    let mut pos = header.header_size;
-    let mut max_uncompressed_len = 0u64;
-    let mut compressed_blocks = 0;
+    let (mut pos, mut max_uncompressed_len, mut compressed_blocks) = (header.header_size, 0u64, 0);
     loop {
         let block = parse_block_header(&src[pos..])?;
         pos += BLOCK_HEADER_SIZE + block.input_size();
@@ -245,14 +252,16 @@ pub(crate) fn scan_frame(src: &[u8]) -> Result<(FrameInfo, usize), Error> {
         compressed_blocks += usize::from(block.block_type == BlockType::Compressed);
         max_uncompressed_len = max_uncompressed_len.saturating_add(block_max);
         if block.last {
+            let ck = 4 * usize::from(header.checksum);
+            if src.len() - pos < ck {
+                return Err(Error::SrcSizeWrong);
+            }
+            pos += ck;
             break;
         }
-    }
-    if header.checksum {
-        if src.len() - pos < 4 {
-            return Err(Error::SrcSizeWrong);
+        if gate.is_some_and(|(blocks, bytes)| compressed_blocks >= blocks && pos >= bytes) {
+            break;
         }
-        pos += 4;
     }
     let info = FrameInfo {
         compressed_len: pos,
@@ -263,32 +272,6 @@ pub(crate) fn scan_frame(src: &[u8]) -> Result<(FrameInfo, usize), Error> {
         is_skippable: false,
     };
     Ok((info, compressed_blocks))
-}
-
-// Fast gate check for one-shot pipelining: returns true once the frame has at least
-// `gate_blocks` compressed blocks and `gate_bytes` bytes, without walking the remaining blocks.
-pub(crate) fn frame_passes_gate(src: &[u8], gate_blocks: usize, gate_bytes: usize) -> bool {
-    let Ok(FrameStart::Frame(header)) = parse_frame_start(src) else {
-        return false;
-    };
-    let (mut pos, mut compressed) = (header.header_size, 0);
-    loop {
-        let Ok(block) = parse_block_header(&src[pos..]) else {
-            return false;
-        };
-        pos += BLOCK_HEADER_SIZE + block.input_size();
-        if pos > src.len() {
-            return false;
-        }
-        compressed += usize::from(block.block_type == BlockType::Compressed);
-        if block.last {
-            let ck = 4 * usize::from(header.checksum);
-            return src.len() - pos >= ck && compressed >= gate_blocks && pos + ck >= gate_bytes;
-        }
-        if compressed >= gate_blocks && pos >= gate_bytes {
-            return true;
-        }
-    }
 }
 
 // `ZSTD_findFrameCompressedSize`: size of the (skippable) frame at the start of `src`,

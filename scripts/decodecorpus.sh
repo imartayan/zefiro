@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds tests/decodecorpus.c of zstd v1.5.7 (downloaded once into target/upstream, or
+# Builds tests/decodecorpus.c of zstd v1.6.0 (downloaded once into target/upstream, or
 # the tree in $ZSTD_SRC) and fills
 # corpus/decodecorpus/{zst,orig} with valid frames using every format feature
 # and their originals.

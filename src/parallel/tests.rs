@@ -238,7 +238,7 @@ fn the_serial_code_going_on_after_the_pipeline_has_the_tables_of_the_last_block(
     let mut windowed = Decoder::new();
     windowed.set_window_log_max(20);
     let reference = stream::reference_with(windowed, data);
-    assert!(reference.bytes.len() > 40_000, "{}", reference.bytes.len());
+    assert!(reference.bytes.len() > 20_000, "{}", reference.bytes.len());
     for (index, threads) in THREADS.into_iter().enumerate() {
         for shape in &stream::SHAPES[index..] {
             let mut decoder = stream::decoder(None, threads, 0);

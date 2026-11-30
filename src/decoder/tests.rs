@@ -285,12 +285,12 @@ fn compressed_block_limits() {
 }
 
 #[test]
-fn rle_and_raw_blocks_may_exceed_the_block_size_limit() {
-    // libzstd checks that against the window only when streaming.
+fn rle_and_raw_blocks_cannot_exceed_the_block_size_limit() {
+    // libzstd 1.6.0 enforces `blockSizeMax` on raw and RLE blocks in one-shot too.
     let size = 1 << 20;
     let input = frame(0, false, &[block(true, RLE, size, b"x")], &[]);
     let input = [&input[..4], &[0x00, 0x00], &input[6..]].concat();
-    assert_eq!(decode(&input, size).unwrap(), vec![b'x'; size]);
+    assert_eq!(decode(&input, size), Err(Error::CorruptionDetected));
 }
 
 #[test]

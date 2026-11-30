@@ -280,11 +280,11 @@ pub fn assert_agree(ours: &Outcome, theirs: &Outcome, what: &str) {
 
 /// Checks that the linked C library is the expected oracle.
 ///
-/// Specifically: libzstd 1.5.7, no legacy support, dictionary ID check enabled (it is
+/// Specifically: libzstd 1.6.0, no legacy support, dictionary ID check enabled (it is
 /// compiled out in `FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION` builds).
 pub fn check_oracle_build() {
     // SAFETY: no preconditions.
-    assert_eq!(unsafe { ZSTD_versionNumber() }, 10507, "not libzstd 1.5.7");
+    assert_eq!(unsafe { ZSTD_versionNumber() }, 10600, "not libzstd 1.6.0");
     let mut oracle = Libzstd::new();
     // Single-segment frame, 1-byte dictionary ID 5, content size 0, empty raw last block.
     let with_dictionary_id = [0x28, 0xB5, 0x2F, 0xFD, 0x21, 0x05, 0x00, 0x01, 0x00, 0x00];

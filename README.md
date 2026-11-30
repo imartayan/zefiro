@@ -12,7 +12,7 @@ It only decodes; for compression, use [zstd](https://crates.io/crates/zstd).
 Every decoding path is checked for exact parity with `libzstd`.
 Unsafe blocks are validated with [Miri](https://github.com/rust-lang/miri) to prevent undefined behavior, the multi-threaded pipeline with [ThreadSanitizer](https://clang.llvm.org/docs/ThreadSanitizer.html) to prevent data races, streaming consistency is verified with [proptest](https://github.com/proptest-rs/proptest), and differential fuzzing against `libzstd` ensures stability on both valid and corrupted inputs.
 
-Output is byte-identical to `libzstd` 1.5.7 on all valid frames.
+Output is byte-identical to `libzstd` 1.6.0 on all valid frames.
 Legacy formats (v0.1 to v0.7) and magicless frames are *not* supported.
 
 ## Usage
@@ -60,11 +60,11 @@ There are several zstd crates in the Rust ecosystem, but most attempt to impleme
 
 | Crate | Source LOC* | Safe | Fuzzed vs `libzstd` | Parallel Decompression |
 | :--- | :---: | :---: | :---: | :---: |
-| **zefiro** | **~5K** | Some unsafe (Miri checked) | ✅ | ✅ |
+| **zefiro** (1.0.0) | **~5K** | Some unsafe (Miri checked) | ✅ | ✅ |
 | [rust-zstd](https://github.com/physwkim/rust-zstd) (0.4.1) | ~19K | ❌ | ❌ | ✅ |
 | [ruzstd](https://github.com/KillingSpark/zstd-rs) (0.9.1) | ~7K | ❌ | ⚠️ | ❌ |
-| [zrip](https://github.com/paddor/zrip) (0.8.16) | ~13K | ✅ | ✅ | ❌ |
-| [mzstd](https://github.com/M-Compressors/mzstd) (0.2.11) | ~30K | ✅ | ✅ | ❌ |
+| [zrip](https://github.com/paddor/zrip) (0.8.31) | ~16K | ✅ | ✅ | ❌ |
+| [mzstd](https://github.com/M-Compressors/mzstd) (0.2.17) | ~33K | ✅ | ✅ | ❌ |
 
 *Counted with [tokei](https://github.com/XAMPPRocky/tokei) excluding tests and `#[cfg(test)]` blocks.
 
@@ -81,14 +81,14 @@ cargo r -r -p compare --bin bench -- --exhaustive
 
 `--threads 4` adds the multi-threaded zefiro and rust-zstd with 4 threads, and `--large` adds larger inputs (fetched with `scripts/fetch-large-corpus.sh`).
 
-#### ARM (Apple M1, 2026-11-06)
+#### ARM (Apple M1, 2026-11-29)
 
 | Mode | zefiro | rust-zstd | ruzstd | zrip | mzstd |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| One-shot | **+5.5%** | +4.3% | -69.8% | -21.5% | -13.2% |
-| Stream | **+5.9%** | +2.9% | -68.9% | -53.7% | -14.9% |
-| One-shot, 4 threads | **+109.7%** | +87.6% | - | - | - |
-| Stream, 4 threads | **+117.6%** | +80.1% | - | - | - |
+| One-shot | **+5.2%** | +4.1% | -69.7% | -12.8% | -14.2% |
+| Stream | **+5.4%** | +2.3% | -68.7% | -20.3% | -15.7% |
+| One-shot, 4 threads | **+121.0%** | +84.0% | - | - | - |
+| Stream, 4 threads | **+115.5%** | +77.7% | - | - | - |
 
 #### x86 (AMD Zen 3, 2026-11-05)
 

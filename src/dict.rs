@@ -23,8 +23,8 @@ pub struct Dictionary(Arc<Parsed>);
 #[derive(Debug)]
 struct Parsed {
     id: u32,
-    // The whole dictionary: libzstd's `ZSTD_DDict` keeps the entropy header in the history
-    // (unlike `ZSTD_decompress_usingDict`, which starts it after the header), then
+    // The dictionary content: libzstd 1.6.0 (PR #4991) restricts matches to the content
+    // section (unlike 1.5.7's `ZSTD_DDict` which kept the entropy header in history), then
     // `WILDCOPY_OVERLENGTH` bytes of slack for wild copies.
     padded: Vec<u8>,
     entropy: Option<Entropy>,
@@ -44,14 +44,17 @@ impl Dictionary {
     /// tables or repeat offsets are invalid is `DictionaryCorrupted`. Empty input is a
     /// dictionary with no content, which decodes like no dictionary.
     pub fn new(bytes: &[u8]) -> Result<Self, Error> {
-        let (id, entropy) = if bytes.len() < HEADER_SIZE || read_le32(bytes, 0) != MAGIC {
-            (0, None)
-        } else {
-            (read_le32(bytes, 4), Some(read_entropy(bytes)?))
-        };
-        let mut padded = Vec::with_capacity(bytes.len() + WILDCOPY_OVERLENGTH);
-        padded.extend_from_slice(bytes);
-        padded.resize(bytes.len() + WILDCOPY_OVERLENGTH, 0);
+        let (id, entropy, content_start) =
+            if bytes.len() < HEADER_SIZE || read_le32(bytes, 0) != MAGIC {
+                (0, None, 0)
+            } else {
+                let (entropy, start) = read_entropy(bytes)?;
+                (read_le32(bytes, 4), Some(entropy), start)
+            };
+        let content = &bytes[content_start..];
+        let mut padded = Vec::with_capacity(content.len() + WILDCOPY_OVERLENGTH);
+        padded.extend_from_slice(content);
+        padded.resize(content.len() + WILDCOPY_OVERLENGTH, 0);
         Ok(Self(Arc::new(Parsed {
             id,
             padded,
@@ -64,10 +67,10 @@ impl Dictionary {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.0.padded.len() == WILDCOPY_OVERLENGTH
+        self.0.entropy.is_none() && self.0.padded.len() == WILDCOPY_OVERLENGTH
     }
 
-    // The dictionary and its slack.
+    // The dictionary content and its slack.
     pub(crate) fn padded(&self) -> &[u8] {
         &self.0.padded
     }
@@ -78,7 +81,7 @@ impl Dictionary {
 }
 
 // `ZSTD_loadDEntropy`.
-fn read_entropy(dict: &[u8]) -> Result<Entropy, Error> {
+fn read_entropy(dict: &[u8]) -> Result<(Entropy, usize), Error> {
     if dict.len() <= HEADER_SIZE {
         return Err(Error::DictionaryCorrupted);
     }
@@ -101,11 +104,15 @@ fn read_entropy(dict: &[u8]) -> Result<Entropy, Error> {
             return Err(Error::DictionaryCorrupted);
         }
     }
-    Ok(Entropy {
-        huffman,
-        sequences,
-        repeat_offsets,
-    })
+    used += REPEAT_OFFSETS_SIZE;
+    Ok((
+        Entropy {
+            huffman,
+            sequences,
+            repeat_offsets,
+        },
+        used,
+    ))
 }
 
 #[cfg(test)]

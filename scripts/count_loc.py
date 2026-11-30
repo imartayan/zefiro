@@ -46,10 +46,10 @@ REPOS = [
     },
     {
         "name": "zrip",
-        "version": "0.8.16",
+        "version": "0.8.31",
         "url": "https://github.com/paddor/zrip",
-        "crate_name": "zrip-0.8.16",
-        "extra_crates": ["zrip-core-0.11.1", "zrip-decode-0.8.13", "zrip-encode-0.9.4"],
+        "crate_name": "zrip-0.8.31",
+        "extra_crates": ["zrip-core-0.14.5", "zrip-decode-0.8.23", "zrip-encode-0.10.8"],
         "src_paths": [
             "src",
             "crates/core/src",
@@ -65,9 +65,9 @@ REPOS = [
     },
     {
         "name": "mzstd",
-        "version": "0.2.11",
+        "version": "0.2.17",
         "url": "https://github.com/M-Compressors/mzstd",
-        "crate_name": "mzstd-0.2.11",
+        "crate_name": "mzstd-0.2.17",
         "src_paths": ["src"],
         "safe": "✅",
         "fuzzed": "✅",

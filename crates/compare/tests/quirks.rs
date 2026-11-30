@@ -252,8 +252,9 @@ fn offset_zero_and_a_repeat_that_becomes_zero_are_corruption() {
 }
 
 // Literal length 1, offset code 2 (1 + 2 bits), match length code 52 (65539 + 16 bits).
-// The block regenerates more than the 128 KiB limit, which libzstd only enforces when its
-// literals sit in the output past the block.
+// The block regenerates more than the 128 KiB limit: libzstd 1.6.0 rejects the block
+// afterward as `CorruptionDetected` when literals stay in place, or earlier as
+// `DstSizeTooSmall` when it places literals in the output buffer past the block.
 #[test]
 fn block_output_limit_depends_on_where_libzstd_puts_literals() {
     let mut check = Check::new();
@@ -264,14 +265,14 @@ fn block_output_limit_depends_on_where_libzstd_puts_literals() {
         rle_sequences(count, (1, 2, 52), &fields)
     };
     // 16 sequences: raw literals are read in place from the input (32 bytes follow them),
-    // so the capacity is the limit. Literals in the extra buffer (RLE) leave room after
-    // the block for them, which caps the block.
+    // so the block decodes past 128 KiB and fails the post-block `blockSizeMax` check.
+    // Literals in the extra buffer (RLE) leave room after the block, capping it earlier.
     let many = sequences(16, &[]);
     let total = 16 * (1 + 65_539) + 24;
-    check.ok(
+    check.err(
         &compressed_frame(WINDOW_128K, &raw_literals(&[5; 40]), &many),
         total,
-        total,
+        Code::CorruptionDetected,
         "in place",
     );
     check.err(
@@ -286,12 +287,17 @@ fn block_output_limit_depends_on_where_libzstd_puts_literals() {
         Code::DstSizeTooSmall,
         "literals after the block",
     );
-    // 2 sequences: 131 158 bytes, 54 over 128 KiB + 32. Accepted up to the capacity where
-    // libzstd starts to put the (RLE) literals after the block.
+    // 2 sequences: 131 158 bytes, 54 over 128 KiB + 32. Fails `blockSizeMax` up to the
+    // capacity where libzstd puts the (RLE) literals after the block (`DstSizeTooSmall`).
     let two = sequences(2, &[40, 0]);
     let input = compressed_frame(WINDOW_128K, &rle_literals(5, 40), &two);
     let room = 131_072 + 64 + 40;
-    check.ok(&input, room, 131_158, "no room after the block");
+    check.err(
+        &input,
+        room,
+        Code::CorruptionDetected,
+        "no room after the block",
+    );
     check.err(
         &input,
         room + 1,
@@ -469,18 +475,18 @@ fn repeated_tables_need_a_previous_block() {
 #[ignore = "streaming single-pass shortcut"]
 fn streaming_single_pass_shortcut() {}
 
-// Raw and RLE blocks ignore the block size limit.
+// Raw and RLE blocks respect the block size limit (enforced in libzstd 1.6.0).
 #[test]
-fn raw_and_rle_blocks_ignore_the_block_size_limit() {
+fn raw_and_rle_blocks_respect_the_block_size_limit() {
     let mut check = Check::new();
     let big = vec![b'z'; 200_000];
-    check.ok(
+    check.err(
         &frame(WINDOW_1K, false, &[raw_block(true, &big)], &[]),
         200_000,
-        200_000,
+        Code::CorruptionDetected,
         "raw block",
     );
-    check.ok(
+    check.err(
         &frame(
             WINDOW_1K,
             false,
@@ -488,7 +494,7 @@ fn raw_and_rle_blocks_ignore_the_block_size_limit() {
             &[],
         ),
         200_000,
-        200_000,
+        Code::CorruptionDetected,
         "rle block",
     );
     // An all-ones content size means unknown, not 2^64 - 1.

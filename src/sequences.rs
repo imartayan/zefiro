@@ -173,11 +173,12 @@ struct Cursor {
     lit: *const u8,
 }
 
-// History before the segment being written: the previous segment of a ring, of which
-// `out[..len]` is the end, or a dictionary, followed by `WILDCOPY_OVERLENGTH` bytes of slack.
+// History before the segment being written: the previous segment of a ring (ending at
+// `end`, with `len <= end` bytes still in the window), or a dictionary, followed by
+// `WILDCOPY_OVERLENGTH` bytes of slack.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Ext<'a> {
-    Ring(usize),
+    Ring { end: usize, len: usize },
     Dict(&'a [u8]),
 }
 
@@ -1290,10 +1291,10 @@ unsafe fn exec_sequence_ext(
         return Err(Error::CorruptionDetected);
     }
     let from_ext = match_length.min(offset - match_start);
-    let source = ext_len + match_start - offset;
+    let source = limits.ext.end() + match_start - offset;
     let ext_source = match limits.ext {
         Ext::Dict(padded) => padded.as_ptr(),
-        Ext::Ring(_) => {
+        Ext::Ring { .. } => {
             // History within the slack of the output position may be overwritten by the wild
             // copies, and reads past the ring are out: the exact path.
             let clobbered = source < match_start + WILDCOPY_OVERLENGTH;
@@ -1418,9 +1419,9 @@ fn copy_match(
     let (mut dest, mut remaining, mut source) = (dest, match_length, 0);
     if offset > dest {
         let from_previous = remaining.min(offset - dest);
-        let start = ext_len - (offset - dest);
+        let start = ext.end() - (offset - dest);
         match ext {
-            Ext::Ring(_) => {
+            Ext::Ring { .. } => {
                 // SAFETY: start and dest are within the ring buffer; ranges may overlap.
                 unsafe {
                     core::ptr::copy(out_base.add(start), out_base.add(dest), from_previous);
@@ -1458,9 +1459,18 @@ fn copy_match(
 }
 
 impl Ext<'_> {
+    pub(crate) const NONE: Self = Self::Ring { end: 0, len: 0 };
+
     pub(crate) const fn len(self) -> usize {
         match self {
-            Self::Ring(len) => len,
+            Self::Ring { len, .. } => len,
+            Self::Dict(padded) => padded.len() - WILDCOPY_OVERLENGTH,
+        }
+    }
+
+    pub(crate) const fn end(self) -> usize {
+        match self {
+            Self::Ring { end, .. } => end,
             Self::Dict(padded) => padded.len() - WILDCOPY_OVERLENGTH,
         }
     }

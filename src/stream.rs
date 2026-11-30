@@ -106,7 +106,7 @@ pub(crate) struct Stream {
     block: Vec<u8>,
     block_loaded: usize,
     // `ring[..ring_len]`: `out_start..out_end` is decoded and not yet flushed. The segment
-    // being written starts at 0; `ext_len` bytes of the previous one are history. Like
+    // being written starts at 0; `ext_len` bytes ending at `ext_end` are history. Like
     // libzstd's buffers, `block_buffer_len` and `ring_len` only grow, except when they are
     // oversized for long (a verdict depends on the room left in the ring).
     ring: Vec<u8>,
@@ -116,6 +116,8 @@ pub(crate) struct Stream {
     out_start: usize,
     out_end: usize,
     segment_end: usize,
+    window_size: u64,
+    ext_end: usize,
     ext_len: usize,
     // The history before the segment is the dictionary, until the ring restarts.
     ext_dict: bool,
@@ -164,22 +166,26 @@ impl Stream {
 
     // The window check and buffer sizing of `zdss_loadHeader` (a skippable frame has no
     // window and no blocks).
-    fn begin_frame(&mut self, header: &FrameHeader, has_dictionary: bool) -> Result<(), Error> {
+    fn begin_frame(
+        &mut self,
+        header: &FrameHeader,
+        dict_content_len: Option<usize>,
+    ) -> Result<(), Error> {
         let window_size = header.window_size.max(WINDOW_SIZE_MIN);
         if window_size > self.max_window_size {
             return Err(Error::WindowTooLarge);
         }
         let block_size_max = header.block_size_max as usize;
         self.adjust_buffers(window_size, block_size_max, header.content_size)?;
-        self.content_size = header.content_size;
-        self.block_size_max = block_size_max;
-        self.checksum = header.checksum;
-        self.decoded_size = 0;
-        self.segment_end = 0;
-        self.ext_len = 0;
-        self.ext_dict = has_dictionary;
-        self.stage = Stage::BlockHeader;
-        self.expected = BLOCK_HEADER_SIZE;
+        (self.content_size, self.block_size_max, self.checksum) =
+            (header.content_size, block_size_max, header.checksum);
+        (self.decoded_size, self.segment_end, self.ext_end) = (0, 0, 0);
+        (self.window_size, self.ext_len, self.ext_dict) = (
+            header.window_size,
+            dict_content_len.unwrap_or(0),
+            dict_content_len.is_some(),
+        );
+        (self.stage, self.expected) = (Stage::BlockHeader, BLOCK_HEADER_SIZE);
         Ok(())
     }
 
@@ -337,7 +343,8 @@ impl Decoder {
                         }
                         start => start,
                     };
-                    if let FrameStart::Frame(header) = start
+                    if ip == stream.header_len
+                        && let FrameStart::Frame(header) = start
                         && header
                             .content_size
                             .is_some_and(|size| output.len() as u64 >= size)
@@ -352,8 +359,11 @@ impl Decoder {
                     match start {
                         FrameStart::Frame(header) => {
                             self.check_frame_header(&header)?;
-                            self.stream
-                                .begin_frame(&header, self.dictionary.is_some())?;
+                            let dict_len = self
+                                .dictionary
+                                .as_ref()
+                                .map(|d| d.padded().len() - WILDCOPY_OVERLENGTH);
+                            self.stream.begin_frame(&header, dict_len)?;
                         }
                         FrameStart::Skippable { content_size } => {
                             self.stream.begin_skippable_frame(content_size)?;
@@ -483,12 +493,20 @@ impl Decoder {
             verify_checksum,
             ..
         } = self;
-        // `ZSTD_checkContinuity`: after a restart the previous segment becomes history.
+        // `ZSTD_checkContinuity`: after a restart the previous segment becomes history;
+        // once a full window has been decoded, external history shrinks as the prefix grows.
         if capacity > 0 && stream.out_start != stream.segment_end {
+            stream.ext_end = stream.segment_end;
             stream.ext_len = stream.segment_end;
             stream.ext_dict = false;
             sequences.dictionary_end_kept = false;
             stream.segment_end = stream.out_start;
+        }
+        if capacity > 0 && stream.decoded_size > 0 && stream.decoded_size >= stream.window_size {
+            let max_ext = stream.window_size.saturating_sub(stream.segment_end as u64);
+            stream.ext_len = stream
+                .ext_len
+                .min(usize::try_from(max_ext).unwrap_or(usize::MAX));
         }
         match stream.stage {
             Stage::BlockHeader => {
@@ -505,10 +523,15 @@ impl Decoder {
                     } else {
                         Stage::Block
                     };
-                } else if !block.last {
-                    stream.expected = BLOCK_HEADER_SIZE;
                 } else {
-                    (stream.stage, stream.expected) = frame_end(stream.checksum);
+                    if stream.block_type != BlockType::Raw {
+                        return Err(Error::CorruptionDetected);
+                    }
+                    if block.last {
+                        stream.finish_blocks()?;
+                    } else {
+                        stream.expected = BLOCK_HEADER_SIZE;
+                    }
                 }
                 Ok(0)
             }
@@ -518,8 +541,15 @@ impl Decoder {
                     BlockType::Compressed => {
                         stream.expected = 0;
                         let ext = match dictionary {
-                            Some(dictionary) if stream.ext_dict => Ext::Dict(dictionary.padded()),
-                            _ => Ext::Ring(stream.ext_len),
+                            Some(dictionary) if stream.ext_dict => {
+                                let padded = dictionary.padded();
+                                let content_len = padded.len() - WILDCOPY_OVERLENGTH;
+                                Ext::Dict(&padded[content_len - stream.ext_len..])
+                            }
+                            _ => Ext::Ring {
+                                end: stream.ext_end,
+                                len: stream.ext_len,
+                            },
                         };
                         blocks.decode_block(
                             literals,
@@ -553,18 +583,14 @@ impl Decoder {
                 if stream.checksum && *verify_checksum {
                     blocks.hash_block(checksum, stream.output(), start, decoded);
                 }
-                stream.segment_end = start + decoded;
+                if decoded != 0 {
+                    stream.segment_end = start + decoded;
+                }
                 if stream.expected > 0 {
                     return Ok(decoded);
                 }
                 if stream.stage == Stage::LastBlock {
-                    if stream
-                        .content_size
-                        .is_some_and(|size| size != stream.decoded_size)
-                    {
-                        return Err(Error::CorruptionDetected);
-                    }
-                    (stream.stage, stream.expected) = frame_end(stream.checksum);
+                    stream.finish_blocks()?;
                 } else {
                     (stream.stage, stream.expected) = (Stage::BlockHeader, BLOCK_HEADER_SIZE);
                 }
@@ -588,12 +614,18 @@ impl Decoder {
     }
 }
 
-// The stage after the last block.
-const fn frame_end(checksum: bool) -> (Stage, usize) {
-    if checksum {
-        (Stage::Checksum, CHECKSUM_SIZE)
-    } else {
-        (Stage::End, 0)
+impl Stream {
+    // Checks the declared content size at the last block and moves to the checksum or end.
+    fn finish_blocks(&mut self) -> Result<(), Error> {
+        if self.content_size.is_some_and(|s| s != self.decoded_size) {
+            return Err(Error::CorruptionDetected);
+        }
+        (self.stage, self.expected) = if self.checksum {
+            (Stage::Checksum, CHECKSUM_SIZE)
+        } else {
+            (Stage::End, 0)
+        };
+        Ok(())
     }
 }
 

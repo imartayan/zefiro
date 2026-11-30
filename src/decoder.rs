@@ -312,7 +312,7 @@ impl Decoder {
                     let ext = self
                         .dictionary
                         .as_ref()
-                        .map_or(Ext::Ring(0), |d| Ext::Dict(d.padded()));
+                        .map_or(Ext::NONE, |d| Ext::Dict(d.padded()));
                     let history = History {
                         ext,
                         streaming: false,
@@ -335,6 +335,9 @@ impl Decoder {
                     written,
                 )?,
             };
+            if block_written > header.block_size_max as usize {
+                return Err(Error::CorruptionDetected);
+            }
             if header.checksum && self.verify_checksum {
                 blocks.hash_block(&mut self.checksum, output, written, block_written);
             }

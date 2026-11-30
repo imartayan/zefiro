@@ -69,7 +69,7 @@ fn run(
     let end = history.len() + capacity;
     let place = Placement {
         range: history.len()..end,
-        ext: Ext::Ring(0),
+        ext: Ext::NONE,
         total_history: 0,
     };
     let block_end = state.execute_block(nb_seq, stream, &literals, uninit_mut(&mut out), &place)?;
@@ -154,7 +154,7 @@ fn repeat_mode_needs_a_block_that_started_decoding() {
     let mut out = [0; 10];
     let place = Placement {
         range: 0..10,
-        ext: Ext::Ring(0),
+        ext: Ext::NONE,
         total_history: 0,
     };
     assert!(
@@ -233,7 +233,7 @@ fn run_split(
     let mut out = [history, &vec![0; capacity]].concat();
     let place = Placement {
         range: history.len()..history.len() + capacity,
-        ext: Ext::Ring(0),
+        ext: Ext::NONE,
         total_history: 0,
     };
     let cold = state.begin_block(nb_seq);
@@ -314,7 +314,7 @@ fn execution_checks_in_libzstd_order() {
             sequence,
             &literals,
             &mut position,
-            Ext::Ring(0),
+            Ext::NONE,
         )
     };
     let mut out = [0u8; 64];
@@ -369,7 +369,10 @@ fn matches_reach_the_previous_ring_segment() {
             ring[ext_len - 4..ext_len].copy_from_slice(b"6789");
             let place = Placement {
                 range: 0..end,
-                ext: Ext::Ring(ext_len),
+                ext: Ext::Ring {
+                    end: ext_len,
+                    len: ext_len,
+                },
                 total_history: 0,
             };
             let block_end =
@@ -386,7 +389,7 @@ fn matches_reach_the_previous_ring_segment() {
     // Four bytes back from the start of a segment, with 3 bytes of the previous one.
     let place = Placement {
         range: 0..70,
-        ext: Ext::Ring(3),
+        ext: Ext::Ring { end: 3, len: 3 },
         total_history: 0,
     };
     let mut out = [0; 70];
@@ -528,7 +531,7 @@ fn run_loop<const PREFETCH: bool>(
     let end = history.len() + capacity;
     let place = Placement {
         range: history.len()..end,
-        ext: Ext::Ring(0),
+        ext: Ext::NONE,
         total_history: 0,
     };
     let decoder = || SequenceDecoder::new(stream, &state.tables, state.repeat_offsets);

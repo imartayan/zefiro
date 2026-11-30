@@ -620,3 +620,53 @@ fn random_frames_dictionaries_and_chunkings_agree() {
         })
         .unwrap();
 }
+
+/// libzstd 1.6.0 (PR #4991): matches into a formatted dictionary must stay inside its
+/// content section and never read back into the entropy header.
+#[test]
+fn matches_into_formatted_dictionary_header_are_rejected() {
+    // Minimal formatted dictionary: magic, ID = 0x04030201, 2-symbol Huffman table, three
+    // log-5 FSE tables (counts 16 + 16), repeat offsets [1, 4, 8], and 16 bytes of content.
+    let content = b"0123456789abcdef";
+    let mut dict = Vec::new();
+    dict.extend_from_slice(&MAGIC_DICTIONARY);
+    dict.extend_from_slice(&[1, 2, 3, 4]);
+    dict.extend_from_slice(&[0x81, 0x10]);
+    for _ in 0..3 {
+        dict.extend_from_slice(&[0x10, 0x3F]);
+    }
+    for offset in [1u32, 4, 8] {
+        dict.extend_from_slice(&offset.to_le_bytes());
+    }
+    dict.extend_from_slice(content);
+
+    // 1 sequence: literal_length = 0, match_length = 3 (code 0), offset = 16 or 17.
+    // Offset encoding: offset_value = offset + 3 -> 19 (code 4: 16 + 3) vs 20 (code 4: 16 + 4).
+    let make_frame = |extra: u64| {
+        let sequences = rle_sequences(1, (0, 4, 0), &[(extra, 4)]);
+        let payload = [raw_literals(b""), sequences].concat();
+        // Frame with 128 KiB window and 4-byte dict ID [1, 2, 3, 4].
+        let mut out = Vec::new();
+        out.extend_from_slice(&[0x28, 0xB5, 0x2F, 0xFD, 0x03, WINDOW_128K, 1, 2, 3, 4]);
+        out.extend_from_slice(&block(true, COMPRESSED_BLOCK, payload.len(), &payload));
+        out
+    };
+
+    // Offset 16 hits the first byte of content: valid.
+    let at_content_start = make_frame(3);
+    let outcome = compare_dictionary(&dict, &at_content_start, 32, "content start").unwrap();
+    assert!(matches!(outcome, Outcome::Ok { ref output, .. } if output == b"012"));
+    let stream =
+        compare_stream_dictionary(&dict, &at_content_start, &[1024], &[32], 0, "stream ok");
+    assert!(matches!(stream.outcome, Outcome::Ok { ref output, .. } if output == b"012"));
+
+    // Offset 17 reaches 1 byte into the formatted dictionary header: rejected in 1.6.0.
+    let into_header = make_frame(4);
+    let outcome = compare_dictionary(&dict, &into_header, 32, "into header").unwrap();
+    assert!(matches!(outcome, Outcome::Err(Code::CorruptionDetected)));
+    let stream = compare_stream_dictionary(&dict, &into_header, &[1024], &[32], 0, "stream err");
+    assert!(matches!(
+        stream.outcome,
+        Outcome::Err(Code::CorruptionDetected)
+    ));
+}

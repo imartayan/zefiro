@@ -947,8 +947,8 @@ impl Source for Buffered<'_> {
         Sequence {
             literal_length: (raw.literal_length_from & REL_LITERAL_MASK) as usize,
             match_length: raw.match_length as usize,
-            // A zero offset is invalid: -1 fails the bounds check at execution.
-            offset: if offset == 0 { usize::MAX } else { offset },
+            // A zero offset fails the bounds checks at execution (`offset - 1`).
+            offset,
         }
     }
 
@@ -1180,7 +1180,7 @@ unsafe fn exec_sequence<K: Kernel, const EXT: bool>(
     };
     // The segment start bounds the history, except in a ring (`EXT`), where all that is out of
     // the fast path is one cold call (two calls in the loop slow it by 20%).
-    let before_segment = offset > literals_end.addr() - limits.out_base.addr();
+    let before_segment = offset.wrapping_sub(1) >= literals_end.addr() - limits.out_base.addr();
     if EXT {
         if literal_length > literals_left
             || literals_end.wrapping_add(match_length) > limits.fast_end
@@ -1295,7 +1295,7 @@ unsafe fn exec_sequence_ext(
     let literals_end = op.wrapping_add(literal_length);
     let match_start = literals_end.addr() - limits.out_base.addr();
     let ext_len = limits.ext.len();
-    if offset > match_start + ext_len {
+    if offset.wrapping_sub(1) >= match_start + ext_len {
         return Err(Error::CorruptionDetected);
     }
     let from_ext = match_length.min(offset - match_start);
@@ -1421,7 +1421,7 @@ fn copy_match(
     ext: Ext<'_>,
 ) -> Result<(), Error> {
     let ext_len = ext.len();
-    if offset > dest + ext_len {
+    if offset.wrapping_sub(1) >= dest + ext_len {
         return Err(Error::CorruptionDetected);
     }
     let (mut dest, mut remaining, mut source) = (dest, match_length, 0);

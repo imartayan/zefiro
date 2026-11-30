@@ -66,11 +66,27 @@ impl EltX1 {
 // nb_bits, length, then one or two symbols (low byte first) in the high half, `length` how
 // many: one load per cell, and the shift by the cell uses its low byte as is.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(transparent)]
 pub(crate) struct EltX2(u32);
 
 impl EltX2 {
     const fn new(sequence: u16, nb_bits: u8, length: u8) -> Self {
         Self(nb_bits as u32 | (length as u32) << 8 | (sequence as u32) << 16)
+    }
+
+    // The symbols' bytes, nb_bits and length. On x86-64 as three narrow loads: extracting them
+    // from one load takes 2 more ALU ops per symbol (Zen 3 dict-1k -5%).
+    #[inline(always)]
+    #[allow(clippy::trivially_copy_pass_by_ref)]
+    const fn fields(&self) -> ([u8; 2], u8, u8) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let cell = core::ptr::from_ref(self).cast::<u8>();
+            // SAFETY: a cell is a little-endian `u32`.
+            unsafe { (cell.add(2).cast::<[u8; 2]>().read(), *cell, *cell.add(1)) }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        (self.sequence().to_le_bytes(), self.nb_bits(), self.length())
     }
 
     pub(crate) const fn sequence(self) -> u16 {
@@ -982,17 +998,13 @@ impl Variant for X2 {
                 let mut consumed = 0;
                 for _ in 0..symbols {
                     // SAFETY: shift >= 52 so the shifted index is < TABLE_SIZE.
-                    let elt = unsafe { *table.get_unchecked((unread >> shift) as usize) };
+                    let elt = unsafe { table.get_unchecked((unread >> shift) as usize) };
+                    let (sequence, nb_bits, length) = elt.fields();
                     // SAFETY: op + room <= end <= dst.len(), each iteration writes 2 bytes <= room.
-                    unsafe {
-                        dst_ptr
-                            .add(op)
-                            .cast::<[u8; 2]>()
-                            .write_unaligned(elt.sequence().to_le_bytes());
-                    }
-                    unread <<= elt.nb_bits() & 0x3F;
-                    consumed += u32::from(elt.nb_bits());
-                    op += usize::from(elt.length());
+                    unsafe { dst_ptr.add(op).cast::<[u8; 2]>().write_unaligned(sequence) };
+                    unread <<= nb_bits & 0x3F;
+                    consumed += u32::from(nb_bits);
+                    op += usize::from(length);
                 }
                 bits.skip(consumed);
             }
@@ -1005,30 +1017,22 @@ impl Variant for X2 {
             while bits.reload() == Status::Unfinished && op + 2 <= end {
                 let unread = bits.unread();
                 // SAFETY: shift >= 52.
-                let elt = unsafe { *table.get_unchecked((unread >> shift) as usize) };
+                let elt = unsafe { table.get_unchecked((unread >> shift) as usize) };
+                let (sequence, nb_bits, length) = elt.fields();
                 // SAFETY: op + 2 <= end <= dst.len().
-                unsafe {
-                    dst_ptr
-                        .add(op)
-                        .cast::<[u8; 2]>()
-                        .write_unaligned(elt.sequence().to_le_bytes());
-                }
-                bits.skip(u32::from(elt.nb_bits()));
-                op += usize::from(elt.length());
+                unsafe { dst_ptr.add(op).cast::<[u8; 2]>().write_unaligned(sequence) };
+                bits.skip(u32::from(nb_bits));
+                op += usize::from(length);
             }
             while op + 2 <= end {
                 let unread = bits.unread();
                 // SAFETY: shift >= 52.
-                let elt = unsafe { *table.get_unchecked((unread >> shift) as usize) };
+                let elt = unsafe { table.get_unchecked((unread >> shift) as usize) };
+                let (sequence, nb_bits, length) = elt.fields();
                 // SAFETY: op + 2 <= end <= dst.len().
-                unsafe {
-                    dst_ptr
-                        .add(op)
-                        .cast::<[u8; 2]>()
-                        .write_unaligned(elt.sequence().to_le_bytes());
-                }
-                bits.skip(u32::from(elt.nb_bits()));
-                op += usize::from(elt.length());
+                unsafe { dst_ptr.add(op).cast::<[u8; 2]>().write_unaligned(sequence) };
+                bits.skip(u32::from(nb_bits));
+                op += usize::from(length);
             }
         }
         if op < end {

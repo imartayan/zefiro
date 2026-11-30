@@ -379,33 +379,34 @@ fn read_stats(
     src: &[u8],
 ) -> Result<Stats, Error> {
     let first = usize::from(*src.first().ok_or(Error::SrcSizeWrong)?);
-    let (header_size, weight_count);
-    if first >= 128 {
+    // Weights are below 16: raw nibbles, or FSE symbols that `WEIGHT_OF_SYMBOL` clamps.
+    let mut counts = Lanes::default();
+    let (header_size, weight_count) = if first >= 128 {
         // Raw 4-bit weights, at most 128 of them.
-        weight_count = first - 127;
-        header_size = weight_count.div_ceil(2);
-        if header_size + 1 > src.len() {
+        let count = first - 127;
+        let size = count.div_ceil(2);
+        if size + 1 > src.len() {
             return Err(Error::SrcSizeWrong);
         }
-        for n in (0..weight_count).step_by(2) {
-            weights[n] = src[1 + n / 2] >> 4;
-            weights[n + 1] = src[1 + n / 2] & 15;
+        for n in (0..count).step_by(2) {
+            let byte = src[1 + n / 2];
+            (weights[n], weights[n + 1]) = (byte >> 4, byte & 15);
+            counts.bump(byte >> 4);
+            if n + 1 < count {
+                counts.bump(byte & 15);
+            }
         }
+        (size, count)
     } else {
-        header_size = first;
-        if header_size + 1 > src.len() {
+        if first + 1 > src.len() {
             return Err(Error::SrcSizeWrong);
         }
         // The last weight is implied: at most 255 are decoded.
-        weight_count =
-            fse::decompress_weights(&mut weights[..SYMBOL_COUNT - 1], &src[1..=header_size])?;
-    }
+        let dst = &mut weights[..SYMBOL_COUNT - 1];
+        let count = fse::decompress_weights(dst, &src[1..=first], |w| counts.bump(w))?;
+        (first, count)
+    };
 
-    // Weights are below 16: raw nibbles, or FSE symbols that `WEIGHT_OF_SYMBOL` clamps.
-    let mut counts = Lanes::default();
-    for &weight in &weights[..weight_count] {
-        counts.bump(weight);
-    }
     if (TABLE_LOG_MAX as u8 + 1..16).any(|weight| counts.get(weight) != 0) {
         return Err(Error::CorruptionDetected);
     }

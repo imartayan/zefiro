@@ -11,6 +11,8 @@ const MIN_TABLE_LOG: i32 = 5;
 const NCOUNT_TABLE_LOG_MAX: i32 = 15;
 const MAX_SYMBOLS: usize = 256;
 const WEIGHTS_TABLE_LOG_MAX: u32 = 6;
+// Largest symbol count fitting `workspace_words(WEIGHTS_TABLE_LOG_MAX, 11)` (at table log 5).
+const WEIGHTS_MAX_SYMBOLS: usize = 92;
 // Largest table of any use (the sequence tables).
 const SPREAD_MAX: usize = 512;
 // Symbol of each weights cell: above 15 is read as 15, which `read_stats` rejects like 13.
@@ -371,51 +373,60 @@ const fn workspace_words(table_log: u32, max_symbol: u32) -> u32 {
 }
 
 // `FSE_decompress_wksp` for byte symbols with a table log of at most 6, as
-// used for Huffman weights. Returns the number of symbols written to `dst`.
-pub(crate) fn decompress_weights(dst: &mut [u8], src: &[u8]) -> Result<usize, Error> {
-    let mut norm = [0i16; MAX_SYMBOLS];
+// used for Huffman weights. Calls `on_weight` for each decoded weight and
+// returns the number of symbols written to `dst`.
+#[inline(always)]
+pub(crate) fn decompress_weights(
+    dst: &mut [u8],
+    src: &[u8],
+    mut emit: impl FnMut(u8),
+) -> Result<usize, Error> {
+    let mut norm = [0i16; WEIGHTS_MAX_SYMBOLS];
     let ncount = read_ncount(&mut norm, src)?;
-    if ncount.table_log > WEIGHTS_TABLE_LOG_MAX
-        || workspace_words(ncount.table_log, ncount.max_symbol)
-            > workspace_words(WEIGHTS_TABLE_LOG_MAX, 11)
-    {
+    let (log, max_sym) = (ncount.table_log, ncount.max_symbol);
+    if log > WEIGHTS_TABLE_LOG_MAX || workspace_words(log, max_sym) > workspace_words(6, 11) {
         return Err(Error::CorruptionDetected);
     }
     let mut table = FseTable::<{ 1 << WEIGHTS_TABLE_LOG_MAX }>::EMPTY;
-    let counts = &norm[..=ncount.max_symbol as usize];
-    table.build(
-        counts,
-        ncount.table_log,
-        &WEIGHT_OF_SYMBOL,
-        &[0; MAX_SYMBOLS],
-    );
+    let (counts, zeros) = (&norm[..=max_sym as usize], [0; MAX_SYMBOLS]);
+    table.build(counts, log, &WEIGHT_OF_SYMBOL, &zeros);
     let mut bits = BitReader::new(&src[ncount.bytes_read..]).ok_or(Error::CorruptionDetected)?;
 
-    let init_state = |bits: &mut BitReader<'_>| {
+    let mut init = || {
         let state = bits.read_bits(ncount.table_log) as usize;
         bits.reload();
         state
     };
-    let decode = |state: &mut usize, bits: &mut BitReader<'_>| {
-        let cell = table.entries[*state];
-        *state = usize::from(cell.next_state) + bits.read_bits(u32::from(cell.nb_bits)) as usize;
-        cell.base_value as u8
-    };
-    let mut state1 = init_state(&mut bits);
-    let mut state2 = init_state(&mut bits);
+    let (mut state1, mut state2) = (init(), init());
     if bits.reload() == Status::Overflow {
         return Err(Error::CorruptionDetected);
     }
 
     let mut op = 0;
     while bits.reload() == Status::Unfinished && op + 3 < dst.len() {
-        dst[op] = decode(&mut state1, &mut bits);
-        dst[op + 1] = decode(&mut state2, &mut bits);
-        dst[op + 2] = decode(&mut state1, &mut bits);
-        dst[op + 3] = decode(&mut state2, &mut bits);
+        let (mut unread, mut consumed) = (bits.unread(), 0u32);
+        let mut step = |state: &mut usize| {
+            // SAFETY: `table_log <= WEIGHTS_TABLE_LOG_MAX = 6`, so `*state < 64`.
+            let cell = unsafe { *table.entries.get_unchecked(*state) };
+            let nb = u32::from(cell.nb_bits);
+            *state = usize::from(cell.next_state) + (((unread >> 1) >> (!nb & 63)) as usize);
+            (unread, consumed) = (unread << nb, consumed + nb);
+            emit(cell.base_value as u8);
+            cell.base_value as u8
+        };
+        for i in 0..4 {
+            dst[op + i] = step(if i & 1 == 0 { &mut state1 } else { &mut state2 });
+        }
+        bits.skip(consumed);
         op += 4;
     }
     // Past the last reload the two states drain alternately; the stream ends on overflow.
+    let mut decode = |state: &mut usize, bits: &mut BitReader<'_>| {
+        let cell = table.entries[*state];
+        *state = usize::from(cell.next_state) + bits.read_bits(u32::from(cell.nb_bits)) as usize;
+        emit(cell.base_value as u8);
+        cell.base_value as u8
+    };
     loop {
         if op + 2 > dst.len() {
             return Err(Error::DstSizeTooSmall);
@@ -426,15 +437,7 @@ pub(crate) fn decompress_weights(dst: &mut [u8], src: &[u8]) -> Result<usize, Er
             dst[op] = decode(&mut state2, &mut bits);
             return Ok(op + 1);
         }
-        if op + 2 > dst.len() {
-            return Err(Error::DstSizeTooSmall);
-        }
-        dst[op] = decode(&mut state2, &mut bits);
-        op += 1;
-        if bits.reload() == Status::Overflow {
-            dst[op] = decode(&mut state1, &mut bits);
-            return Ok(op + 1);
-        }
+        core::mem::swap(&mut state1, &mut state2);
     }
 }
 

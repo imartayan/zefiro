@@ -101,7 +101,8 @@ fn decodecorpus_frames_stream_like_libzstd() {
 
 /// The sets `corpus/decodecorpus/dict*` (`scripts/decodecorpus.sh ... --use-dict=SIZE`):
 /// frames using a generated dictionary, with offsets reaching into it past the window.
-/// They decode to their originals through both APIs, with the dictionary ID checked
+/// They decode to their originals one-shot (streamed: unless rejected by the 1.6.0 window
+/// bound), with the dictionary ID checked
 /// (no dictionary: `DictionaryWrong`), and agree with libzstd at other capacities,
 /// chunkings and window limits.
 #[test]
@@ -175,9 +176,12 @@ fn decodecorpus_frames_with_a_dictionary_decode_like_libzstd() {
                     window_log,
                     &what,
                 );
+                // Since 1.6.0, streaming bounds the dictionary to the window once a full
+                // window is decoded, so a later match into it is `CorruptionDetected`.
                 if window_log == 0 {
                     match run.outcome {
                         Outcome::Ok { output, .. } => assert!(output == original, "{what}: wrong"),
+                        Outcome::Err(Code::CorruptionDetected) => {}
                         Outcome::Err(code) => panic!("{what}: {code:?}"),
                     }
                 }

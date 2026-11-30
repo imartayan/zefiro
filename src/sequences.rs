@@ -78,6 +78,7 @@ pub(crate) struct Tables {
     // Per table (ll, of, ml): the cells are not a copy of the predefined table.
     custom: [bool; 3],
     pub(crate) short_offsets: bool,
+    pub(crate) long_offsets: bool,
 }
 
 // How stage 1 of the split path knows a table: not built, only what it is built from.
@@ -251,6 +252,7 @@ impl Tables {
             ml: FseTable::EMPTY,
             custom: [true; 3],
             short_offsets: false,
+            long_offsets: false,
         })
     }
 
@@ -304,7 +306,20 @@ impl Tables {
                     &OF_DEFAULT_TABLE,
                     (&OF_BASE, &OF_EXTRA_BITS),
                 )?;
-                self.short_offsets = short_offset_share(&self.of) >= SHORT_OFFSET_SHARE_MIN;
+                (self.short_offsets, self.long_offsets) = match def.kind {
+                    TableKind::Dictionary => {
+                        let tables = dictionary.ok_or(Error::CorruptionDetected)?;
+                        (tables.short_offsets, tables.long_offsets)
+                    }
+                    TableKind::Predefined => (false, true),
+                    TableKind::Rle(symbol) => {
+                        ((2..=4).contains(&symbol), symbol > LONG_OFFSET_BITS)
+                    }
+                    TableKind::Counts => offset_shares(
+                        &def.norm[..=usize::from(def.max_symbol)],
+                        u32::from(def.table_log),
+                    ),
+                };
                 Ok(())
             }
             _ => build_from_def(
@@ -316,10 +331,6 @@ impl Tables {
                 (&ML_BASE, &ML_EXTRA_BITS),
             ),
         }
-    }
-
-    pub(crate) fn has_long_offsets(&self) -> bool {
-        long_offset_share(&self.of) >= LONG_OFFSET_SHARE_MIN
     }
 
     // Builds the tables `defs` define (fallback restore), whatever they held.
@@ -518,7 +529,7 @@ impl SequencesState {
             (op, literal_pos, self.repeat_offsets) = run_block(
                 decoder,
                 tables.short_offsets,
-                || tables.has_long_offsets(),
+                tables.long_offsets,
                 cold,
                 nb_seq,
                 literals,
@@ -596,7 +607,7 @@ pub(crate) fn execute_decoded(
         (op, literal_pos, *repeat_offsets) = run_block(
             source,
             short_offsets,
-            || long_offsets,
+            long_offsets,
             cold,
             decoded.raw.len(),
             literals,
@@ -613,7 +624,7 @@ pub(crate) fn execute_decoded(
 fn run_block<S: Source>(
     source: impl FnOnce() -> Result<S, Error>,
     short_offsets: bool,
-    long_offsets: impl FnOnce() -> bool,
+    long_offsets: bool,
     cold: bool,
     nb_seq: usize,
     literals: &Literals<'_>,
@@ -621,7 +632,7 @@ fn run_block<S: Source>(
     place: &Placement<'_>,
 ) -> Result<(usize, usize, [u32; 3]), Error> {
     let prefetch =
-        cold || nb_seq > LOOKAHEAD && place.total_history > PREFETCH_HISTORY_MIN && long_offsets();
+        cold || nb_seq > LOOKAHEAD && place.total_history > PREFETCH_HISTORY_MIN && long_offsets;
     // Blocks reaching the previous ring segment always use the portable kernel.
     if place.ext.len() > 0 {
         if prefetch {
@@ -1023,17 +1034,6 @@ struct TableSpec {
     max_log: u32,
 }
 
-// `ZSTD_getOffsetInfo`: cells of the offset table with over `LONG_OFFSET_BITS` extra bits,
-// scaled to 256 cells.
-fn long_offset_share(table: &FseTable<OF_CELLS>) -> usize {
-    let cells = &table.entries[..1 << table.table_log];
-    let long = cells
-        .iter()
-        .filter(|cell| cell.nb_additional_bits > LONG_OFFSET_BITS)
-        .count();
-    long << (OF_TABLE_LOG_MAX - table.table_log)
-}
-
 // `ZSTD_prefetchMatch`: prefetches the match source of `sequence` (the history is the frame's
 // output, an offset past its start is invalid and skipped). Returns the position after it.
 #[inline(always)]
@@ -1047,14 +1047,22 @@ fn prefetch_match(position: usize, sequence: Sequence, limits: &Limits<'_>) -> u
     position.wrapping_add(sequence.match_length)
 }
 
-// Cells of the offset table with codes 2 to 4 (offsets 1 to 28), scaled to 256 cells.
-fn short_offset_share(table: &FseTable<OF_CELLS>) -> usize {
-    let cells = &table.entries[..1 << table.table_log];
-    let short = cells
-        .iter()
-        .filter(|cell| (2..=4).contains(&cell.nb_additional_bits))
-        .count();
-    short << (OF_TABLE_LOG_MAX - table.table_log)
+// Whether enough cells (scaled to 256) of the offset table have codes 2 to 4 (offsets 1 to 28),
+// and over `LONG_OFFSET_BITS` extra bits (`ZSTD_getOffsetInfo`). Code `s` has `s` extra bits.
+fn offset_shares(norm: &[i16], table_log: u32) -> (bool, bool) {
+    let cells = |codes: &[i16]| {
+        codes
+            .iter()
+            .map(|&n| usize::from(n.unsigned_abs()))
+            .sum::<usize>()
+    };
+    let short = cells(norm.get(2..norm.len().min(5)).unwrap_or(&[]));
+    let long = cells(norm.get(usize::from(LONG_OFFSET_BITS) + 1..).unwrap_or(&[]));
+    let scale = OF_TABLE_LOG_MAX - table_log;
+    (
+        short << scale >= SHORT_OFFSET_SHARE_MIN,
+        long << scale >= LONG_OFFSET_SHARE_MIN,
+    )
 }
 
 // The sequence count at the start of a sequences section, and the rest.

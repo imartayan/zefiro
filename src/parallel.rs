@@ -144,7 +144,6 @@ struct WorkerCache {
     huf_gen: u64,
     tables: Box<Tables>,
     table_gen: [u64; 3],
-    long_offsets: bool,
     hash_batch: Vec<Region>,
 }
 
@@ -155,7 +154,6 @@ impl WorkerCache {
             huf_gen: 0,
             tables: Tables::boxed(),
             table_gen: [0; 3],
-            long_offsets: false,
             hash_batch: Vec::new(),
         }
     }
@@ -348,14 +346,11 @@ impl Job {
             if cache.table_gen[index] != self.table_gen[index] {
                 cache.table_gen[index] = 0;
                 cache.tables.build(index, &self.table_defs[index], dict)?;
-                if index == 1 {
-                    cache.long_offsets = cache.tables.has_long_offsets();
-                }
                 cache.table_gen[index] = self.table_gen[index];
             }
         }
         self.short_offsets = cache.tables.short_offsets;
-        self.long_offsets = cache.long_offsets;
+        self.long_offsets = cache.tables.long_offsets;
         self.sequences
             .decode(&cache.tables, &block[self.stream_start..], self.nb_seq)
     }

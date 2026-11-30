@@ -244,7 +244,7 @@ fn run_split(
     let end = execute_decoded(
         &decoded,
         tables.short_offsets,
-        tables.has_long_offsets(),
+        tables.long_offsets,
         cold,
         &mut repeat_offsets,
         &literals,
@@ -271,11 +271,16 @@ fn split_execution_agrees_with_the_fused_loop() {
             blocks.push(rle_block(6, (ll, code, 0), &fields));
         }
     }
-    for block in blocks {
+    // Capacity 4: the zero offset (code 1, extra bit 1, no literals) takes the exact path.
+    for (block, capacity) in blocks.iter().flat_map(|block| [(block, 100), (block, 4)]) {
         let mut state = SequencesState::new();
         let fused =
-            run(&mut state, &block, data, history, 100).map(|out| (out, state.repeat_offsets));
-        assert_eq!(run_split(&block, data, history, 100), fused, "{block:?}");
+            run(&mut state, block, data, history, capacity).map(|out| (out, state.repeat_offsets));
+        assert_eq!(
+            run_split(block, data, history, capacity),
+            fused,
+            "{block:?}"
+        );
     }
 }
 
@@ -593,12 +598,56 @@ fn prefetch_loop_is_chosen_like_libzstd() {
     let predefined = [9, modes(PREDEFINED, PREDEFINED, PREDEFINED), 0];
     state.read_header::<true>(&predefined).unwrap();
     // Predefined offsets: codes 23 to 28 are 6 of 32 cells, 48 out of 256.
-    assert_eq!(long_offset_share(&state.tables.of), 48);
+    assert!(state.tables.long_offsets);
     let rle_long = [1, modes(PREDEFINED, RLE, PREDEFINED), 23];
     let mut state = SequencesState::new();
     state.read_header::<true>(&rle_long).unwrap();
-    assert_eq!(long_offset_share(&state.tables.of), 256);
+    assert!(state.tables.long_offsets);
     let rle_short = [1, modes(PREDEFINED, RLE, PREDEFINED), 22];
     state.read_header::<true>(&rle_short).unwrap();
-    assert_eq!(long_offset_share(&state.tables.of), 0);
+    assert!(!state.tables.long_offsets);
+}
+
+#[test]
+fn offset_shares_match_the_built_table() {
+    let scan_table = |table: &FseTable<OF_CELLS>| {
+        let cells = &table.entries[..1 << table.table_log];
+        let count = |hit: fn(u8) -> bool| {
+            let n = cells
+                .iter()
+                .filter(|cell| hit(cell.nb_additional_bits))
+                .count();
+            n << (OF_TABLE_LOG_MAX - table.table_log)
+        };
+        (
+            count(|bits| (2..=4).contains(&bits)) >= SHORT_OFFSET_SHARE_MIN,
+            count(|bits| bits > LONG_OFFSET_BITS) >= LONG_OFFSET_SHARE_MIN,
+        )
+    };
+    assert_eq!(scan_table(&OF_DEFAULT_TABLE), (false, true));
+    let scan = |norm: &[i16], table_log: u32| {
+        let mut table = FseTable::<OF_CELLS>::EMPTY;
+        table.build(norm, table_log, &OF_BASE, &OF_EXTRA_BITS);
+        scan_table(&table)
+    };
+    let mut norms: Vec<(Vec<i16>, u32)> = Vec::new();
+    // Counts around both thresholds, with -1 (one cell) on short and long codes.
+    for (a, b) in [(0, 0), (1, 1), (3, 0), (4, 7), (-1, -1), (8, 1), (0, 2)] {
+        let mut norm = vec![0i16; 28];
+        norm[3] = a;
+        norm[27] = b;
+        norm[23] = if b == 2 { -1 } else { 0 };
+        let used: i16 = norm.iter().map(|n| n.abs()).sum();
+        norm[0] = 256 - used;
+        norms.push((norm.clone(), 8));
+        norm[0] = 64 - used;
+        norms.push((norm, 6));
+    }
+    for (norm, table_log) in norms {
+        assert_eq!(
+            offset_shares(&norm, table_log),
+            scan(&norm, table_log),
+            "{norm:?}"
+        );
+    }
 }

@@ -60,7 +60,7 @@ There are several zstd crates in the Rust ecosystem, but most attempt to impleme
 
 | Crate | Source LOC* | Safe | Fuzzed vs `libzstd` | Parallel Decompression |
 | :--- | :---: | :---: | :---: | :---: |
-| **zefiro** (1.0.0) | **~5K** | Some unsafe (Miri checked) | ✅ | ✅ |
+| **zefiro** (1.1.0) | **~5K** | Some unsafe (Miri checked) | ✅ | ✅ |
 | [rust-zstd](https://github.com/physwkim/rust-zstd) (0.4.1) | ~19K | ❌ | ❌ | ✅ |
 | [ruzstd](https://github.com/KillingSpark/zstd-rs) (0.9.1) | ~7K | ❌ | ⚠️ | ❌ |
 | [zrip](https://github.com/paddor/zrip) (0.8.31) | ~16K | ✅ | ✅ | ❌ |

@@ -63,12 +63,27 @@ impl EltX1 {
     }
 }
 
-// `sequence` holds one or two symbols (low byte first), `length` how many.
+// nb_bits, length, then one or two symbols (low byte first) in the high half, `length` how
+// many: one load per cell, and the shift by the cell uses its low byte as is.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct EltX2 {
-    pub(crate) sequence: u16,
-    pub(crate) nb_bits: u8,
-    pub(crate) length: u8,
+pub(crate) struct EltX2(u32);
+
+impl EltX2 {
+    const fn new(sequence: u16, nb_bits: u8, length: u8) -> Self {
+        Self(nb_bits as u32 | (length as u32) << 8 | (sequence as u32) << 16)
+    }
+
+    pub(crate) const fn sequence(self) -> u16 {
+        (self.0 >> 16) as u16
+    }
+
+    pub(crate) const fn nb_bits(self) -> u8 {
+        self.0 as u8
+    }
+
+    pub(crate) const fn length(self) -> u8 {
+        (self.0 >> 8) as u8
+    }
 }
 
 // The decoding table kept between blocks (libzstd's `hufTable`): one of the
@@ -560,11 +575,7 @@ impl Fill<'_> {
         let rank_val = &self.rank_val[consumed_bits];
         if min_weight > 1 {
             // Combined weights too large for a second symbol: `first` alone.
-            let single = EltX2 {
-                sequence: u16::from(first),
-                nb_bits: consumed_bits as u8,
-                length: 1,
-            };
+            let single = EltX2::new(u16::from(first), consumed_bits as u8, 1);
             table[..rank_val[min_weight] as usize].fill(single);
         }
         for (w, &at) in rank_val
@@ -604,11 +615,7 @@ fn fill_weight(
             || (u16::from(symbol), 1),
             |first| (u16::from(first) + (u16::from(symbol) << 8), 2),
         );
-        EltX2 {
-            sequence,
-            nb_bits: nb_bits as u8,
-            length: count,
-        }
+        EltX2::new(sequence, nb_bits as u8, count)
     };
     // Short runs are fixed-size arrays, stored as one wide write each.
     fn short_runs<const LENGTH: usize>(
@@ -947,9 +954,9 @@ impl Variant for X2 {
     ) -> usize {
         // SAFETY: log <= TABLE_LOG_MAX = 12, so look_bits_fast(log) < TABLE_SIZE.
         let elt = unsafe { *table.get_unchecked(bits.look_bits_fast(log) as usize) };
-        dst[op..op + 2].copy_from_slice(&elt.sequence.to_le_bytes());
-        bits.skip(u32::from(elt.nb_bits));
-        usize::from(elt.length)
+        dst[op..op + 2].copy_from_slice(&elt.sequence().to_le_bytes());
+        bits.skip(u32::from(elt.nb_bits()));
+        usize::from(elt.length())
     }
 
     fn decode_stream(
@@ -980,11 +987,11 @@ impl Variant for X2 {
                         dst_ptr
                             .add(op)
                             .cast::<[u8; 2]>()
-                            .write_unaligned(elt.sequence.to_le_bytes());
+                            .write_unaligned(elt.sequence().to_le_bytes());
                     }
-                    unread <<= elt.nb_bits & 0x3F;
-                    consumed += u32::from(elt.nb_bits);
-                    op += usize::from(elt.length);
+                    unread <<= elt.nb_bits() & 0x3F;
+                    consumed += u32::from(elt.nb_bits());
+                    op += usize::from(elt.length());
                 }
                 bits.skip(consumed);
             }
@@ -1003,10 +1010,10 @@ impl Variant for X2 {
                     dst_ptr
                         .add(op)
                         .cast::<[u8; 2]>()
-                        .write_unaligned(elt.sequence.to_le_bytes());
+                        .write_unaligned(elt.sequence().to_le_bytes());
                 }
-                bits.skip(u32::from(elt.nb_bits));
-                op += usize::from(elt.length);
+                bits.skip(u32::from(elt.nb_bits()));
+                op += usize::from(elt.length());
             }
             while op + 2 <= end {
                 let unread = bits.unread();
@@ -1017,10 +1024,10 @@ impl Variant for X2 {
                     dst_ptr
                         .add(op)
                         .cast::<[u8; 2]>()
-                        .write_unaligned(elt.sequence.to_le_bytes());
+                        .write_unaligned(elt.sequence().to_le_bytes());
                 }
-                bits.skip(u32::from(elt.nb_bits));
-                op += usize::from(elt.length);
+                bits.skip(u32::from(elt.nb_bits()));
+                op += usize::from(elt.length());
             }
         }
         if op < end {
@@ -1028,11 +1035,11 @@ impl Variant for X2 {
             // consumes the bits of both symbols (clamped).
             // SAFETY: log <= 12, so look_bits_fast(log) < TABLE_SIZE.
             let elt = unsafe { *table.get_unchecked(bits.look_bits_fast(log) as usize) };
-            dst[op] = elt.sequence as u8;
-            if elt.length == 1 {
-                bits.skip(u32::from(elt.nb_bits));
+            dst[op] = elt.sequence() as u8;
+            if elt.length() == 1 {
+                bits.skip(u32::from(elt.nb_bits()));
             } else {
-                bits.skip_clamped(u32::from(elt.nb_bits));
+                bits.skip_clamped(u32::from(elt.nb_bits()));
             }
         }
     }
@@ -1091,10 +1098,10 @@ unsafe fn fast_symbol_x2(
     unsafe {
         dst.add(*op)
             .cast::<[u8; 2]>()
-            .write_unaligned(elt.sequence.to_le_bytes());
+            .write_unaligned(elt.sequence().to_le_bytes());
     }
-    *bits <<= elt.nb_bits & 0x3F;
-    *op += usize::from(elt.length);
+    *bits <<= elt.nb_bits() & 0x3F;
+    *op += usize::from(elt.length());
 }
 
 #[cfg(test)]

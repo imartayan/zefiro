@@ -144,12 +144,12 @@ fn x2_pairs_agree_with_the_x1_codes() {
     assert_eq!(x2.table_log, FAST_TABLE_LOG);
     for index in 0..1usize << FAST_TABLE_LOG {
         let (e1, e2) = (x1.x1[index], x2.x2[index]);
-        assert_eq!(e2.sequence as u8, e1.byte());
-        assert!(e2.nb_bits >= e1.nb_bits() && e2.length >= 1);
-        if e2.length == 2 {
+        assert_eq!(e2.sequence() as u8, e1.byte());
+        assert!(e2.nb_bits() >= e1.nb_bits() && e2.length() >= 1);
+        if e2.length() == 2 {
             let second = x1.x1[(index << e1.nb_bits()) & ((1 << FAST_TABLE_LOG) - 1)];
-            assert_eq!((e2.sequence >> 8) as u8, second.byte());
-            assert_eq!(e2.nb_bits, e1.nb_bits() + second.nb_bits());
+            assert_eq!((e2.sequence() >> 8) as u8, second.byte());
+            assert_eq!(e2.nb_bits(), e1.nb_bits() + second.nb_bits());
         }
     }
 }
@@ -580,11 +580,7 @@ mod against_libzstd {
     fn c_cells_x2(table: &[u32], count: usize) -> Vec<EltX2> {
         table[1..=count]
             .iter()
-            .map(|&cell| EltX2 {
-                sequence: cell as u16,
-                nb_bits: (cell >> 16) as u8,
-                length: (cell >> 24) as u8,
-            })
+            .map(|&cell| EltX2::new(cell as u16, (cell >> 16) as u8, (cell >> 24) as u8))
             .collect()
     }
 

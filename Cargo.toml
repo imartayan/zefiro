@@ -1,6 +1,6 @@
 [package]
 name = "zefiro"
-version = "1.0.0"
+version = "1.1.0"
 edition.workspace = true
 authors = ["Igor Martayan"]
 description = "A fast zstd decoder in pure Rust, with multi-threaded decompression, tested and fuzzed against libzstd"

@@ -3,6 +3,8 @@
 <!-- next-header -->
 ## [Unreleased]
 
+## 1.1.0
+
 Parity with `libzstd` 1.6.0 and faster multi-threaded and small-frame decoding.
 
 - Match `libzstd` 1.6.0 behavior: reject matches into formatted dictionary headers (PR #4991), bound external history to the window after a full window in streaming (CVE-2026-124851), and enforce block size limits on one-shot raw/RLE blocks and streaming empty blocks.
